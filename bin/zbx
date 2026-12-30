@@ -13,8 +13,19 @@ DEFAULT_MEMORY="${ZBX_MEMORY:-4g}"
 DEFAULT_CPUS="${ZBX_CPUS:-4}"
 DEFAULT_NETWORK="bridge"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_SHARE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+resolve_script_dir() {
+  local src="${BASH_SOURCE[0]}"
+  local dir
+  while [[ -L "$src" ]]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="${dir}/${src}"
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+
+SCRIPT_DIR="$(resolve_script_dir)"
+REPO_SHARE_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd)"
 
 DRY_RUN=0
 
@@ -547,6 +558,47 @@ append_port_flag() {
   validate_port "$lport"
   validate_port "$rport"
   PORT_FLAGS+=(-p "127.0.0.1:${lport}:${rport}")
+  LOCAL_PORTS+=("$lport")
+}
+
+find_port_owner_container() {
+  local lport="$1"
+  local skip_cn="$2"
+  "$ENGINE_BIN" ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null \
+    | awk -F'\t' -v skip="$skip_cn" -v pat="(^|[[:space:],])[^[:space:],]*:${lport}->" '
+        $1 != "" && $1 != skip && $2 ~ pat { print $1; exit }
+      ' || true
+}
+
+find_port_owner_process() {
+  local lport="$1"
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$lport" -sTCP:LISTEN -Fpc 2>/dev/null \
+      | awk '/^p/{pid=substr($0,2)} /^c/{cmd=substr($0,2); if (pid != "") { print cmd " (pid " pid ")"; exit }}' || true
+  fi
+}
+
+check_port_conflicts() {
+  local name="$1"
+  local cn="$2"
+  shift 2
+  (( $# > 0 )) || return 0
+
+  local eng_label
+  eng_label="$(basename "$ENGINE_BIN")"
+  local pfile="$DEFAULT_CONFIG_DIR/repos/${name}.env"
+  local lport owner proc_owner
+  for lport in "$@"; do
+    [[ -n "$lport" ]] || continue
+    owner="$(find_port_owner_container "$lport" "$cn")"
+    if [[ -n "$owner" ]]; then
+      die "port $lport is already used by running container '$owner' (stop it with: $eng_label stop $owner, or change PORTS in $pfile and run: zbx down --name $name)"
+    fi
+    proc_owner="$(find_port_owner_process "$lport")"
+    if [[ -n "$proc_owner" ]]; then
+      die "port $lport is already in use on the host by $proc_owner (stop that process, or change PORTS in $pfile and run: zbx down --name $name)"
+    fi
+  done
 }
 
 do_up() {
@@ -565,6 +617,7 @@ do_up() {
   validate_cpus "$cpus"
 
   local -a PORT_FLAGS=()
+  local -a LOCAL_PORTS=()
   local spec
   for spec in "$@"; do
     [[ -n "$spec" ]] && append_port_flag "$spec"
@@ -582,10 +635,17 @@ do_up() {
   cn="$(cname "$name")"
   if container_exists "$name"; then
     if ! container_running "$name"; then
+      if (( ! DRY_RUN )); then
+        check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+      fi
       run_engine_quiet start "$cn"
     fi
     echo "zbx: ready (existing): $name ($cn)"
     return 0
+  fi
+
+  if (( ! DRY_RUN )); then
+    check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
   fi
 
   local -a extra_flags=()
@@ -602,7 +662,7 @@ do_up() {
   # - Zero forwarded SSH agent, sockets, or host env secrets
   # - Dropped capabilities, no-new-privileges, pid limit, non-root user
   # - Loopback-only host port bindings (127.0.0.1:<local>:<remote>)
-  run_engine_quiet run -d \
+  if ! run_engine_quiet run -d \
     --name "$cn" \
     --hostname "$name" \
     --network "$network" \
@@ -616,7 +676,13 @@ do_up() {
     ${extra_flags[@]+"${extra_flags[@]}"} \
     ${PORT_FLAGS[@]+"${PORT_FLAGS[@]}"} \
     "$image" \
-    sleep infinity
+    sleep infinity; then
+    # Avoid leaving a half-created container behind if starting the proxy failed
+    if (( ! DRY_RUN )) && container_exists "$name" && ! container_running "$name"; then
+      "$ENGINE_BIN" rm -f "$cn" >/dev/null 2>&1 || true
+    fi
+    exit 1
+  fi
 
   echo "zbx: ready: $name ($cn, image=$image, mem=$memory, cpus=$cpus, ro=$readonly_fs, net=$network)"
 }
