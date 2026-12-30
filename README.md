@@ -1,6 +1,6 @@
 # zbx
 
-Zero-mount box over rootless Podman.
+Zero-mount box for running repos in containers (Podman or Docker).
 
 Run `zbx dev` inside any git repo to stand up a hardened Linux container, sync the repo without wiping `node_modules`, install dependencies only when the lockfile hash changes, and launch the dev server with loopback-only port forwarding.
 
@@ -21,7 +21,9 @@ ln -sf /path/to/zbx/bin/zbx ~/.local/bin/zbx
 zbx images build all
 ```
 
-Requirements: macOS or Linux with rootless `podman` and `bash` (compatible with stock macOS Bash 3.2). No Node, Go, Rust, Python, or third-party packages are needed on the host.
+Requirements: macOS or Linux with **Podman** (preferred) or **Docker**, plus `bash` (compatible with stock macOS Bash 3.2). No Node, Go, Rust, Python, or third-party packages are needed on the host.
+
+Set `ZBX_ENGINE=docker` or `ZBX_ENGINE=podman` (or a full binary path) to override auto-detection.
 
 ## Usage
 
