@@ -169,9 +169,42 @@ git -C "$REPO_PNPM" config user.email test@example.com
 git -C "$REPO_PNPM" config user.name Test
 git -C "$REPO_PNPM" add .
 git -C "$REPO_PNPM" commit -q -m init
-OUT_PNPM="$(cd "$REPO_PNPM" && ZBX_PODMAN="$STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" dev --dry-run)"
+OUT_PNPM="$(cd "$REPO_PNPM" && ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" dev --dry-run)"
 assert_contains "$OUT_PNPM" "localhost/dev-js:latest" "auto-detects dev-js for pnpm"
 assert_contains "$OUT_PNPM" "pnpm install --frozen-lockfile" "auto-detects pnpm install"
+
+# Test 8: Docker engine mode uses docker CLI and container/image inspect
+DOCKER_STUB="$TMP/docker-stub"
+cat > "$DOCKER_STUB" <<'EOF'
+#!/usr/bin/env bash
+echo "DOCKER: $*" >> "$DOCKER_LOG"
+if [[ "$1" == "image" && "$2" == "inspect" ]]; then
+  exit 0
+fi
+if [[ "$1" == "container" && "$2" == "inspect" ]]; then
+  exit 1
+fi
+if [[ "$1" == "info" ]]; then
+  echo "server: 28.0.0"
+  exit 0
+fi
+if [[ "$1" == "--version" ]]; then
+  echo "Docker version 28.0.0"
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$DOCKER_STUB"
+
+OUT_DOCKER="$(cd "$REPO_PNPM" && ZBX_ENGINE=docker ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" dev --dry-run)"
+assert_contains "$OUT_DOCKER" "+ docker run -d" "ZBX_ENGINE=docker emits docker commands"
+assert_not_contains "$OUT_DOCKER" "+ podman " "ZBX_ENGINE=docker never emits podman"
+
+: > "$TMP/docker.log"
+DOCKER_LOG="$TMP/docker.log" ZBX_ENGINE="$DOCKER_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" doctor >/dev/null
+DLOG="$(cat "$TMP/docker.log")"
+assert_contains "$DLOG" "image inspect localhost/dev-base:latest" "docker doctor uses image inspect"
+assert_not_contains "$DLOG" "machine list" "docker doctor skips podman machine list"
 
 printf '\nPassed: %d, Failed: %d\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

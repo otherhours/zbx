@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# zbx: Zero-mount box over rootless Podman (zero host mounts, zero host runtimes).
+# zbx: Zero-mount box over Podman or Docker (zero host mounts, zero host runtimes).
 # Runs installs, dev servers, tests, and arbitrary commands inside disposable
 # Linux containers without mounting $HOME, sockets, credentials, or repo dirs.
 
@@ -20,7 +20,7 @@ DRY_RUN=0
 
 usage() {
   cat <<'EOF'
-zbx — zero-mount box over rootless Podman
+zbx — zero-mount box (Podman or Docker)
 
 Usage:
   zbx dev     [--dirty] [--force-install] [--name <n>] [--dry-run] [-- <args...>]
@@ -47,6 +47,12 @@ Profiles (host-side only, never read from inside repos):
 Supported profile keys:
   IMAGE, MEMORY, CPUS, NETWORK, PORTS, READONLY, DEST, TOOL,
   INSTALL_CMD, DEV_CMD, TEST_CMD, CHECK_CMD, BUILD_CMD, PRESERVE
+
+Environment:
+  ZBX_ENGINE      podman, docker, or path to binary (auto-detects podman then docker)
+  ZBX_CONFIG_DIR  config directory (default: ~/.config/zbx)
+  ZBX_MEMORY      default memory limit (default: 4g)
+  ZBX_CPUS        default cpu limit (default: 4)
 EOF
 }
 
@@ -59,7 +65,52 @@ warn() {
   echo "zbx: warning: $*" >&2
 }
 
-find_podman() {
+engine_kind_for() {
+  local bin="$1"
+  local base
+  base="$(basename "$bin")"
+  case "$base" in
+    *docker*) printf 'docker\n' ;;
+    *podman*) printf 'podman\n' ;;
+    *)        printf 'podman\n' ;;
+  esac
+}
+
+resolve_engine_path() {
+  local spec="$1"
+  if [[ "$spec" == */* ]]; then
+    if [[ -x "$spec" ]]; then
+      printf '%s\n' "$spec"
+      return 0
+    fi
+    return 1
+  fi
+  if command -v "$spec" >/dev/null 2>&1; then
+    command -v "$spec"
+    return 0
+  fi
+  local candidate
+  for candidate in "/opt/homebrew/bin/$spec" "/usr/local/bin/$spec"; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_engine() {
+  if [[ -n "${ZBX_ENGINE:-}" ]]; then
+    if resolve_engine_path "$ZBX_ENGINE"; then
+      return 0
+    fi
+    if (( DRY_RUN )); then
+      printf '%s\n' "$ZBX_ENGINE"
+      return 0
+    fi
+    die "ZBX_ENGINE not found or not executable: $ZBX_ENGINE"
+  fi
+  # Backwards compatibility for ZBX_PODMAN
   if [[ -n "${ZBX_PODMAN:-}" ]]; then
     if [[ -x "$ZBX_PODMAN" ]]; then
       printf '%s\n' "$ZBX_PODMAN"
@@ -67,24 +118,35 @@ find_podman() {
     fi
     die "ZBX_PODMAN is not executable: $ZBX_PODMAN"
   fi
-  if command -v podman >/dev/null 2>&1; then
-    command -v podman
+  if resolve_engine_path podman; then
     return 0
   fi
-  local candidate
-  for candidate in /opt/homebrew/bin/podman /usr/local/bin/podman; do
-    if [[ -x "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-  done
-  die "podman not found (install Podman or set ZBX_PODMAN)"
+  if resolve_engine_path docker; then
+    return 0
+  fi
+  if (( DRY_RUN )); then
+    printf 'podman\n'
+    return 0
+  fi
+  die "no container engine found (install Podman or Docker, or set ZBX_ENGINE)"
 }
 
-PODMAN_BIN=""
-init_podman() {
-  if [[ -z "$PODMAN_BIN" ]]; then
-    PODMAN_BIN="$(find_podman)"
+ENGINE_BIN=""
+ENGINE_KIND=""
+init_engine() {
+  if [[ -z "$ENGINE_BIN" ]]; then
+    ENGINE_BIN="$(find_engine)"
+    ENGINE_KIND="$(engine_kind_for "$ENGINE_BIN")"
+  fi
+}
+
+dry_engine_label() {
+  if [[ -n "${ENGINE_BIN:-}" ]]; then
+    printf '%s\n' "$ENGINE_BIN"
+  elif [[ -n "${ZBX_ENGINE:-}" ]]; then
+    printf '%s\n' "$ZBX_ENGINE"
+  else
+    printf 'podman\n'
   fi
 }
 
@@ -109,28 +171,28 @@ print_cmd() {
   printf '+ %s\n' "${out% }"
 }
 
-run_podman() {
+run_engine() {
   if (( DRY_RUN )); then
-    print_cmd "${PODMAN_BIN:-podman}" "$@"
+    print_cmd "$(dry_engine_label)" "$@"
     return 0
   fi
-  init_podman
-  "$PODMAN_BIN" "$@"
+  init_engine
+  "$ENGINE_BIN" "$@"
 }
 
-run_podman_quiet() {
+run_engine_quiet() {
   if (( DRY_RUN )); then
-    print_cmd "${PODMAN_BIN:-podman}" "$@"
+    print_cmd "$(dry_engine_label)" "$@"
     return 0
   fi
-  init_podman
-  "$PODMAN_BIN" "$@" >/dev/null
+  init_engine
+  "$ENGINE_BIN" "$@" >/dev/null
 }
 
 validate_name() {
   local name="${1:-}"
-  [[ -n "$name" ]] || die "missing sandbox name"
-  [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,48}$ ]] || die "invalid sandbox name: $name"
+  [[ -n "$name" ]] || die "missing box name"
+  [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,48}$ ]] || die "invalid box name: $name"
 }
 
 validate_port() {
@@ -389,10 +451,13 @@ ensure_machine() {
   if (( DRY_RUN )); then
     return 0
   fi
-  init_podman
-  if ! "$PODMAN_BIN" machine info --format '{{.Host.MachineState}}' 2>/dev/null | grep -qi '^running$'; then
+  init_engine
+  if [[ "$ENGINE_KIND" != "podman" ]]; then
+    return 0
+  fi
+  if ! "$ENGINE_BIN" machine info --format '{{.Host.MachineState}}' 2>/dev/null | grep -qi '^running$'; then
     echo "zbx: starting Podman machine..."
-    "$PODMAN_BIN" machine start
+    "$ENGINE_BIN" machine start
   fi
 }
 
@@ -400,16 +465,29 @@ container_exists() {
   if (( DRY_RUN )); then
     return 1
   fi
-  init_podman
-  "$PODMAN_BIN" container exists "$(cname "$1")" >/dev/null 2>&1
+  init_engine
+  if [[ "$ENGINE_KIND" == "docker" ]]; then
+    "$ENGINE_BIN" container inspect "$(cname "$1")" >/dev/null 2>&1
+  else
+    "$ENGINE_BIN" container exists "$(cname "$1")" >/dev/null 2>&1
+  fi
+}
+
+image_exists() {
+  init_engine
+  if [[ "$ENGINE_KIND" == "docker" ]]; then
+    "$ENGINE_BIN" image inspect "$1" >/dev/null 2>&1
+  else
+    "$ENGINE_BIN" image exists "$1" >/dev/null 2>&1
+  fi
 }
 
 container_running() {
   if (( DRY_RUN )); then
     return 0
   fi
-  init_podman
-  [[ "$("$PODMAN_BIN" inspect --format '{{.State.Running}}' "$(cname "$1")" 2>/dev/null || echo false)" == "true" ]]
+  init_engine
+  [[ "$("$ENGINE_BIN" inspect --format '{{.State.Running}}' "$(cname "$1")" 2>/dev/null || echo false)" == "true" ]]
 }
 
 sha256_stdin() {
@@ -494,8 +572,8 @@ do_up() {
 
   ensure_machine
   if (( ! DRY_RUN )); then
-    init_podman
-    if ! "$PODMAN_BIN" image exists "$image" >/dev/null 2>&1; then
+    init_engine
+    if ! image_exists "$image"; then
       die "image '$image' not found (run: zbx images build all)"
     fi
   fi
@@ -504,7 +582,7 @@ do_up() {
   cn="$(cname "$name")"
   if container_exists "$name"; then
     if ! container_running "$name"; then
-      run_podman start "$cn" >/dev/null
+      run_engine_quiet start "$cn"
     fi
     echo "zbx: ready (existing): $name ($cn)"
     return 0
@@ -524,7 +602,7 @@ do_up() {
   # - Zero forwarded SSH agent, sockets, or host env secrets
   # - Dropped capabilities, no-new-privileges, pid limit, non-root user
   # - Loopback-only host port bindings (127.0.0.1:<local>:<remote>)
-  run_podman_quiet run -d \
+  run_engine_quiet run -d \
     --name "$cn" \
     --hostname "$name" \
     --network "$network" \
@@ -593,12 +671,12 @@ do_sync() {
 
   ensure_machine
   if (( ! DRY_RUN )); then
-    container_running "$name" || die "sandbox '$name' is not running (run: zbx up --name $name)"
+    container_running "$name" || die "box '$name' is not running (run: zbx up --name $name)"
   fi
 
   local clean_cmd
   clean_cmd="$(build_clean_script "$dest" "$keep_deps" "$@")"
-  run_podman exec "$cn" sh -c "$clean_cmd"
+  run_engine exec "$cn" sh -c "$clean_cmd"
 
   local -a archive_excl=(":!node_modules" ":!**/node_modules")
   local -a tar_excl=(--exclude='.git' --exclude='./.git' --exclude='node_modules' --exclude='./node_modules' --exclude='*/node_modules' --exclude='./*/node_modules' --exclude='.DS_Store')
@@ -617,28 +695,28 @@ do_sync() {
   if (( dirty )); then
     if (( DRY_RUN )); then
       printf '+ (cd %q && git ls-files -z -co --exclude-standard | tar -cf - %s --null -T -) | %q exec -i %q tar -xf - -C %q\n' \
-        "$root" "${tar_excl[*]}" "${PODMAN_BIN:-podman}" "$cn" "$dest"
+        "$root" "${tar_excl[*]}" "$(dry_engine_label)" "$cn" "$dest"
       echo "zbx: synced (dirty snapshot, keep_deps=$keep_deps) $root -> $name:$dest"
       return 0
     fi
-    init_podman
+    init_engine
     (
       cd "$root"
       git ls-files -z -co --exclude-standard \
         | tar -cf - "${tar_excl[@]}" --null -T -
-    ) | "$PODMAN_BIN" exec -i "$cn" tar -xf - -C "$dest"
+    ) | "$ENGINE_BIN" exec -i "$cn" tar -xf - -C "$dest"
     echo "zbx: synced (dirty snapshot, keep_deps=$keep_deps) $root -> $name:$dest"
   else
     local -a pathspecs=(-- . "${archive_excl[@]}")
     if (( DRY_RUN )); then
       printf '+ git -C %q archive --format=tar HEAD %s | %q exec -i %q tar -xf - -C %q\n' \
-        "$root" "${pathspecs[*]}" "${PODMAN_BIN:-podman}" "$cn" "$dest"
+        "$root" "${pathspecs[*]}" "$(dry_engine_label)" "$cn" "$dest"
       echo "zbx: synced (clean HEAD, keep_deps=$keep_deps) $root -> $name:$dest"
       return 0
     fi
-    init_podman
+    init_engine
     git -C "$root" archive --format=tar HEAD "${pathspecs[@]}" \
-      | "$PODMAN_BIN" exec -i "$cn" tar -xf - -C "$dest"
+      | "$ENGINE_BIN" exec -i "$cn" tar -xf - -C "$dest"
     echo "zbx: synced (clean HEAD, keep_deps=$keep_deps) $root -> $name:$dest"
   fi
 }
@@ -660,17 +738,17 @@ do_install_if_needed() {
   want_hash="$(compute_install_hash "$root")"
 
   if (( DRY_RUN )); then
-    print_cmd "${PODMAN_BIN:-podman}" exec -w "$dest" "$cn" bash -lc "$install_cmd"
+    print_cmd "$(dry_engine_label)" exec -w "$dest" "$cn" bash -lc "$install_cmd"
     return 0
   fi
 
-  init_podman
+  init_engine
   if (( ! force )); then
     local have_hash=""
     local has_nm="1"
-    have_hash="$("$PODMAN_BIN" exec "$cn" sh -c "cat '$hash_file' 2>/dev/null || true")"
+    have_hash="$("$ENGINE_BIN" exec "$cn" sh -c "cat '$hash_file' 2>/dev/null || true")"
     if (( needs_nm )); then
-      has_nm="$("$PODMAN_BIN" exec "$cn" sh -c "test -d '${dest}/node_modules' && echo 1 || echo 0")"
+      has_nm="$("$ENGINE_BIN" exec "$cn" sh -c "test -d '${dest}/node_modules' && echo 1 || echo 0")"
     fi
     if [[ "$has_nm" == "1" && -n "$want_hash" && "$have_hash" == "$want_hash" ]]; then
       echo "zbx: deps up to date (skipping install)"
@@ -679,8 +757,8 @@ do_install_if_needed() {
   fi
 
   echo "zbx: installing deps: $install_cmd"
-  "$PODMAN_BIN" exec -w "$dest" "$cn" bash -lc "$install_cmd"
-  "$PODMAN_BIN" exec "$cn" sh -c "mkdir -p /home/dev/.cache/zbx && printf '%s\n' '$want_hash' > '$hash_file'"
+  "$ENGINE_BIN" exec -w "$dest" "$cn" bash -lc "$install_cmd"
+  "$ENGINE_BIN" exec "$cn" sh -c "mkdir -p /home/dev/.cache/zbx && printf '%s\n' '$want_hash' > '$hash_file'"
 }
 
 run_container_command() {
@@ -706,12 +784,12 @@ run_container_command() {
   fi
 
   if (( DRY_RUN )); then
-    print_cmd "${PODMAN_BIN:-podman}" exec "${tty_flags[@]}" -w "$dest" "$cn" bash -lc "$wrapped"
+    print_cmd "$(dry_engine_label)" exec "${tty_flags[@]}" -w "$dest" "$cn" bash -lc "$wrapped"
     return 0
   fi
 
-  init_podman
-  exec "$PODMAN_BIN" exec "${tty_flags[@]}" -w "$dest" "$cn" bash -lc "$wrapped"
+  init_engine
+  exec "$ENGINE_BIN" exec "${tty_flags[@]}" -w "$dest" "$cn" bash -lc "$wrapped"
 }
 
 split_words_into_ports() {
@@ -928,15 +1006,15 @@ cmd_exec() {
 
   ensure_machine
   if (( ! DRY_RUN )); then
-    container_running "$name" || die "sandbox '$name' is not running"
+    container_running "$name" || die "box '$name' is not running"
   fi
 
   local cn
   cn="$(cname "$name")"
   if [[ $# -eq 1 ]]; then
-    run_podman exec -w "$dir" "$cn" bash -lc "$1"
+    run_engine exec -w "$dir" "$cn" bash -lc "$1"
   else
-    run_podman exec -w "$dir" "$cn" "$@"
+    run_engine exec -w "$dir" "$cn" "$@"
   fi
 }
 
@@ -965,11 +1043,11 @@ cmd_shell() {
   local cn
   cn="$(cname "$name")"
   if (( DRY_RUN )); then
-    print_cmd "${PODMAN_BIN:-podman}" exec -it -w "$dir" "$cn" bash -l
+    print_cmd "$(dry_engine_label)" exec -it -w "$dir" "$cn" bash -l
     return 0
   fi
-  init_podman
-  exec "$PODMAN_BIN" exec -it -w "$dir" "$cn" bash -l
+  init_engine
+  exec "$ENGINE_BIN" exec -it -w "$dir" "$cn" bash -l
 }
 
 cmd_status() {
@@ -982,16 +1060,18 @@ cmd_status() {
     esac
   done
 
-  init_podman
+  init_engine
   if [[ -n "$name" ]]; then
     validate_name "$name"
-    "$PODMAN_BIN" ps -a --filter "name=^$(cname "$name")\$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
+    "$ENGINE_BIN" ps -a --filter "name=^$(cname "$name")\$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
     return 0
   fi
-  echo "=== machine ==="
-  "$PODMAN_BIN" machine list
-  echo "=== sandboxes ==="
-  "$PODMAN_BIN" ps -a --filter "label=zbx=true" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
+  if [[ "$ENGINE_KIND" == "podman" ]]; then
+    echo "=== machine ==="
+    "$ENGINE_BIN" machine list
+  fi
+  echo "=== boxes ==="
+  "$ENGINE_BIN" ps -a --filter "label=zbx=true" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
 }
 
 cmd_down() {
@@ -1012,11 +1092,11 @@ cmd_down() {
 
   ensure_machine
   if (( DRY_RUN )); then
-    run_podman rm -f "$(cname "$name")"
+    run_engine rm -f "$(cname "$name")"
     return 0
   fi
   if container_exists "$name"; then
-    run_podman rm -f "$(cname "$name")" >/dev/null
+    run_engine_quiet rm -f "$(cname "$name")"
     echo "zbx: destroyed: $name"
   else
     echo "zbx: not found: $name"
@@ -1029,7 +1109,7 @@ build_one_image() {
   local ctx="$3"
   [[ -f "$file" ]] || die "Containerfile not found: $file"
   ensure_machine
-  run_podman build -t "$tag" -f "$file" "$ctx"
+  run_engine build -t "$tag" -f "$file" "$ctx"
   echo "zbx: built: $tag"
 }
 
@@ -1064,27 +1144,35 @@ cmd_images() {
 
 cmd_machine() {
   local action="${1:-status}"
-  init_podman
+  init_engine
+  if [[ "$ENGINE_KIND" != "podman" ]]; then
+    die "zbx machine is only needed for Podman (current engine: $ENGINE_KIND)"
+  fi
   case "$action" in
-    start)  "$PODMAN_BIN" machine start ;;
-    stop)   "$PODMAN_BIN" machine stop ;;
-    status) "$PODMAN_BIN" machine list ;;
+    start)  "$ENGINE_BIN" machine start ;;
+    stop)   "$ENGINE_BIN" machine stop ;;
+    status) "$ENGINE_BIN" machine list ;;
     *) die "usage: zbx machine start|stop|status" ;;
   esac
 }
 
 cmd_doctor() {
-  init_podman
+  init_engine
   echo "zbx: $ZBX_VERSION"
-  echo "podman: $PODMAN_BIN ($("$PODMAN_BIN" --version))"
+  echo "engine: $ENGINE_KIND ($ENGINE_BIN, $("$ENGINE_BIN" --version))"
   echo "config: $DEFAULT_CONFIG_DIR"
   echo "images dir: $(resolve_images_dir)"
-  echo "--- machine ---"
-  "$PODMAN_BIN" machine list
+  if [[ "$ENGINE_KIND" == "podman" ]]; then
+    echo "--- machine ---"
+    "$ENGINE_BIN" machine list
+  else
+    echo "--- daemon ---"
+    "$ENGINE_BIN" info --format 'server: {{.ServerVersion}}' 2>&1 || true
+  fi
   echo "--- images ---"
   local img
   for img in localhost/dev-base:latest localhost/dev-js:latest localhost/dev-vp:latest; do
-    if "$PODMAN_BIN" image exists "$img" >/dev/null 2>&1; then
+    if image_exists "$img"; then
       echo "  [ok]      $img"
     else
       echo "  [missing] $img"
