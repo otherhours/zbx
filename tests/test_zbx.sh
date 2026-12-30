@@ -144,8 +144,9 @@ fi
 DEST="$TMP/fakework"
 mkdir -p "$DEST/apps/web/src" "$DEST/apps/web/node_modules/pkg" "$DEST/apps/deleted/src" "$DEST/.t3" "$DEST/.cache-empty"
 touch "$DEST/apps/web/src/old.ts" "$DEST/apps/web/node_modules/pkg/index.js" "$DEST/apps/deleted/src/bye.ts" "$DEST/.t3/state.sqlite"
+sed '$d' "$ZBX" > "$TMP/zbx_lib.sh"
 CLEAN_CMD="$(bash -c "
-  source <(sed '\$d' '$ZBX')
+  source '$TMP/zbx_lib.sh'
   build_clean_script '$DEST' 1 '.t3' '.cache-empty'
 " 2>/dev/null || true)"
 if [[ -n "$CLEAN_CMD" ]]; then
@@ -205,6 +206,125 @@ DOCKER_LOG="$TMP/docker.log" ZBX_ENGINE="$DOCKER_STUB" ZBX_CONFIG_DIR="$TMP/empt
 DLOG="$(cat "$TMP/docker.log")"
 assert_contains "$DLOG" "image inspect localhost/dev-base:latest" "docker doctor uses image inspect"
 assert_not_contains "$DLOG" "machine list" "docker doctor skips podman machine list"
+
+# Test 9: invoking zbx through a symlink still resolves the repo's images/ directory
+mkdir -p "$TMP/bin"
+ln -sf "$ZBX" "$TMP/bin/zbx"
+OUT_SYM="$(ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" "$TMP/bin/zbx" images build vp --dry-run)"
+assert_contains "$OUT_SYM" "$ROOT/images/Containerfile.vp" "symlinked zbx resolves real images dir"
+OUT_SYM_DOC="$(ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" "$TMP/bin/zbx" doctor)"
+assert_contains "$OUT_SYM_DOC" "images dir: $ROOT/images" "symlinked zbx doctor reports real images dir"
+
+# Test 10: relative symlink also resolves the repo's images/ directory
+mkdir -p "$TMP/relbin"
+python3 -c 'import os, sys; target = os.path.realpath(sys.argv[1]); link_dir = os.path.realpath(sys.argv[2]); os.symlink(os.path.relpath(target, link_dir), os.path.join(link_dir, "zbx"))' "$ZBX" "$TMP/relbin"
+OUT_REL="$(ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" "$TMP/relbin/zbx" images build base --dry-run)"
+assert_contains "$OUT_REL" "$ROOT/images/Containerfile.base" "relative symlink resolves real images dir"
+
+# Test 11: port conflict reports owning container and skips run
+CONFLICT_STUB="$TMP/podman-conflict"
+cat > "$CONFLICT_STUB" <<'EOF'
+#!/usr/bin/env bash
+echo "CMD: $*" >> "$CONFLICT_LOG"
+if [[ "$1" == "machine" && "$2" == "info" ]]; then
+  echo "running"
+  exit 0
+fi
+if [[ "$1" == "image" && "$2" == "exists" ]]; then
+  exit 0
+fi
+if [[ "$1" == "container" && "$2" == "exists" ]]; then
+  if [[ "${STUB_EXISTS:-0}" == "1" ]]; then
+    exit 0
+  fi
+  exit 1
+fi
+if [[ "$1" == "inspect" ]]; then
+  echo "false"
+  exit 0
+fi
+if [[ "$1" == "ps" ]]; then
+  printf 'sbx-aide-dev\t127.0.0.1:5733->5733/tcp\n'
+  printf 'other-app\t127.0.0.1:15733->5733/tcp\n'
+  exit 0
+fi
+if [[ "$1" == "run" ]]; then
+  echo "run failed" >&2
+  exit 125
+fi
+exit 0
+EOF
+chmod +x "$CONFLICT_STUB"
+
+: > "$TMP/conflict.log"
+if OUT_C="$(cd "$REPO" && CONFLICT_LOG="$TMP/conflict.log" ZBX_ENGINE="$CONFLICT_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" up -p 5733 2>&1)"; then
+  fail "port conflict should fail"
+else
+  assert_contains "$OUT_C" "port 5733 is already used by running container 'sbx-aide-dev'" "reports exact conflicting container"
+  assert_contains "$OUT_C" "podman-conflict stop sbx-aide-dev" "suggests stop command for conflicting container"
+  CLOG="$(cat "$TMP/conflict.log")"
+  assert_not_contains "$CLOG" "CMD: run " "does not attempt run when port is taken"
+fi
+
+# Test 12: existing stopped/Created container also fails cleanly before start
+: > "$TMP/conflict.log"
+if OUT_E="$(cd "$REPO" && STUB_EXISTS=1 CONFLICT_LOG="$TMP/conflict.log" ZBX_ENGINE="$CONFLICT_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" up -p 5733 2>&1)"; then
+  fail "port conflict on existing container should fail"
+else
+  assert_contains "$OUT_E" "sbx-aide-dev" "reports conflict before restarting stopped container"
+  CLOG_E="$(cat "$TMP/conflict.log")"
+  assert_not_contains "$CLOG_E" "CMD: start " "does not attempt start when port is taken"
+fi
+
+# Test 13: failed run cleans up half-created container
+RACE_STUB="$TMP/podman-race"
+cat > "$RACE_STUB" <<'EOF'
+#!/usr/bin/env bash
+echo "CMD: $*" >> "$RACE_LOG"
+if [[ "$1" == "machine" && "$2" == "info" ]]; then
+  echo "running"
+  exit 0
+fi
+if [[ "$1" == "image" && "$2" == "exists" ]]; then
+  exit 0
+fi
+if [[ "$1" == "container" && "$2" == "exists" ]]; then
+  if [[ -f "$RACE_CREATED" ]]; then
+    exit 0
+  fi
+  exit 1
+fi
+if [[ "$1" == "inspect" ]]; then
+  echo "false"
+  exit 0
+fi
+if [[ "$1" == "ps" ]]; then
+  exit 0
+fi
+if [[ "$1" == "run" ]]; then
+  touch "$RACE_CREATED"
+  exit 125
+fi
+if [[ "$1" == "rm" ]]; then
+  rm -f "$RACE_CREATED"
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$RACE_STUB"
+
+: > "$TMP/race.log"
+rm -f "$TMP/race.created"
+if (cd "$REPO" && RACE_LOG="$TMP/race.log" RACE_CREATED="$TMP/race.created" ZBX_ENGINE="$RACE_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" up -p 59999 >/dev/null 2>&1); then
+  fail "failed run should exit non-zero"
+else
+  RLOG="$(cat "$TMP/race.log")"
+  assert_contains "$RLOG" "CMD: rm -f zbx-demo-vp" "cleans up half-created container on run failure"
+fi
+
+# Test 14: 15733 does not falsely conflict with 5733
+OUT_OK="$(cd "$REPO" && CONFLICT_LOG="$TMP/conflict.log" ZBX_ENGINE="$CONFLICT_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" up -p 15733 2>&1 || true)"
+assert_not_contains "$OUT_OK" "sbx-aide-dev" "does not confuse port 15733 with 5733"
 
 printf '\nPassed: %d, Failed: %d\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))
