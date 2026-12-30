@@ -1,0 +1,1120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# zbx: Zero-mount box over rootless Podman (zero host mounts, zero host runtimes).
+# Runs installs, dev servers, tests, and arbitrary commands inside disposable
+# Linux containers without mounting $HOME, sockets, credentials, or repo dirs.
+
+ZBX_VERSION="0.1.0"
+CONTAINER_PREFIX="zbx-"
+DEFAULT_CONFIG_DIR="${ZBX_CONFIG_DIR:-$HOME/.config/zbx}"
+DEFAULT_DEST="/work"
+DEFAULT_MEMORY="${ZBX_MEMORY:-4g}"
+DEFAULT_CPUS="${ZBX_CPUS:-4}"
+DEFAULT_NETWORK="bridge"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_SHARE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+DRY_RUN=0
+
+usage() {
+  cat <<'EOF'
+zbx — zero-mount box over rootless Podman
+
+Usage:
+  zbx dev     [--dirty] [--force-install] [--name <n>] [--dry-run] [-- <args...>]
+  zbx test    [--dirty] [--force-install] [--name <n>] [--dry-run] [-- <args...>]
+  zbx check   [--dirty] [--force-install] [--name <n>] [--dry-run] [-- <args...>]
+  zbx build   [--dirty] [--force-install] [--name <n>] [--dry-run] [-- <args...>]
+  zbx install [--dirty] [--force]         [--name <n>] [--dry-run]
+  zbx up      [--name <n>] [--image <img>] [-p local[:remote]]... [--network bridge|none]
+              [--memory 4g] [--cpus 4] [--ro] [--dry-run]
+  zbx sync    [--name <n>] [--repo <path>] [--dest /work] [--include-dist] [--dirty]
+              [--keep-deps] [--preserve <relpath>]... [--dry-run]
+  zbx exec    [--name <n>] [--dir /work] [--dry-run] [--] <command...>
+  zbx shell   [--name <n>] [--dir /work] [--dry-run]
+  zbx status  [--name <n>]
+  zbx down    [--name <n>] [--dry-run]
+  zbx images  build [base|js|vp|all] [--dry-run]
+  zbx machine start|stop|status
+  zbx doctor
+  zbx version
+
+Profiles (host-side only, never read from inside repos):
+  ~/.config/zbx/repos/<name>.env
+
+Supported profile keys:
+  IMAGE, MEMORY, CPUS, NETWORK, PORTS, READONLY, DEST, TOOL,
+  INSTALL_CMD, DEV_CMD, TEST_CMD, CHECK_CMD, BUILD_CMD, PRESERVE
+EOF
+}
+
+die() {
+  echo "zbx: $*" >&2
+  exit 1
+}
+
+warn() {
+  echo "zbx: warning: $*" >&2
+}
+
+find_podman() {
+  if [[ -n "${ZBX_PODMAN:-}" ]]; then
+    if [[ -x "$ZBX_PODMAN" ]]; then
+      printf '%s\n' "$ZBX_PODMAN"
+      return 0
+    fi
+    die "ZBX_PODMAN is not executable: $ZBX_PODMAN"
+  fi
+  if command -v podman >/dev/null 2>&1; then
+    command -v podman
+    return 0
+  fi
+  local candidate
+  for candidate in /opt/homebrew/bin/podman /usr/local/bin/podman; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  die "podman not found (install Podman or set ZBX_PODMAN)"
+}
+
+PODMAN_BIN=""
+init_podman() {
+  if [[ -z "$PODMAN_BIN" ]]; then
+    PODMAN_BIN="$(find_podman)"
+  fi
+}
+
+quote_arg() {
+  local a="$1"
+  if [[ "$a" =~ ^[a-zA-Z0-9._:/@=+-]+$ ]]; then
+    printf '%s' "$a"
+  else
+    # sed avoids Bash 3.2's broken backslash-escaping of single quotes in ${var//...}
+    local esc
+    esc="$(printf '%s' "$a" | sed "s/'/'\\\\''/g")"
+    printf "'%s'" "$esc"
+  fi
+}
+
+print_cmd() {
+  local out=""
+  local arg
+  for arg in "$@"; do
+    out+="$(quote_arg "$arg") "
+  done
+  printf '+ %s\n' "${out% }"
+}
+
+run_podman() {
+  if (( DRY_RUN )); then
+    print_cmd "${PODMAN_BIN:-podman}" "$@"
+    return 0
+  fi
+  init_podman
+  "$PODMAN_BIN" "$@"
+}
+
+run_podman_quiet() {
+  if (( DRY_RUN )); then
+    print_cmd "${PODMAN_BIN:-podman}" "$@"
+    return 0
+  fi
+  init_podman
+  "$PODMAN_BIN" "$@" >/dev/null
+}
+
+validate_name() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "missing sandbox name"
+  [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,48}$ ]] || die "invalid sandbox name: $name"
+}
+
+validate_port() {
+  local port="${1:-}"
+  [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 )) || die "invalid port: $port"
+}
+
+validate_dest() {
+  local dest="${1:-}"
+  [[ -n "$dest" ]] || die "empty destination directory"
+  [[ "$dest" == /* ]] || die "destination must be absolute inside container: $dest"
+  [[ "$dest" != *".."* ]] || die "destination must not contain '..': $dest"
+  [[ "$dest" =~ ^/[a-zA-Z0-9._/-]+$ ]] || die "invalid characters in destination: $dest"
+}
+
+validate_relpath() {
+  local p="${1:-}"
+  [[ -n "$p" ]] || die "empty preserve path"
+  [[ "$p" != /* ]] || die "preserve path must be relative: $p"
+  [[ "$p" != *".."* ]] || die "preserve path must not contain '..': $p"
+  [[ "$p" =~ ^[a-zA-Z0-9._/-]+$ ]] || die "invalid characters in preserve path: $p"
+}
+
+validate_memory() {
+  local mem="${1:-}"
+  [[ "$mem" =~ ^[0-9]+[bBkKmMgG]?$ ]] || die "invalid memory limit: $mem"
+}
+
+validate_cpus() {
+  local cpus="${1:-}"
+  [[ "$cpus" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "invalid cpu limit: $cpus"
+}
+
+validate_network() {
+  local net="${1:-}"
+  case "$net" in
+    bridge|none) ;;
+    *) die "invalid network mode '$net' (expected bridge or none)" ;;
+  esac
+}
+
+validate_image() {
+  local img="${1:-}"
+  [[ -n "$img" ]] || die "empty image name"
+  [[ "$img" =~ ^[a-zA-Z0-9._:/@-]+$ ]] || die "invalid image name: $img"
+}
+
+cname() {
+  printf '%s%s' "$CONTAINER_PREFIX" "$1"
+}
+
+default_repo_root() {
+  if git rev-parse --show-toplevel >/dev/null 2>&1; then
+    git rev-parse --show-toplevel
+  else
+    pwd
+  fi
+}
+
+default_name_for_repo() {
+  local root="$1"
+  local base
+  base="$(basename "$root")"
+  # Sanitize characters disallowed in container names
+  base="$(printf '%s' "$base" | tr -c 'a-zA-Z0-9._-' '-' | sed 's/^-*//;s/-*$//')"
+  [[ -n "$base" ]] || base="app"
+  printf '%.48s' "$base"
+}
+
+# Strict KEY=VALUE parser (never sources files, preventing code execution).
+# Profile values live strictly under $DEFAULT_CONFIG_DIR/repos/<name>.env.
+PROF_IMAGE=""
+PROF_MEMORY=""
+PROF_CPUS=""
+PROF_NETWORK=""
+PROF_PORTS=""
+PROF_READONLY=""
+PROF_DEST=""
+PROF_TOOL=""
+PROF_INSTALL_CMD=""
+PROF_DEV_CMD=""
+PROF_TEST_CMD=""
+PROF_CHECK_CMD=""
+PROF_BUILD_CMD=""
+PROF_PRESERVE=""
+
+reset_profile() {
+  PROF_IMAGE=""
+  PROF_MEMORY=""
+  PROF_CPUS=""
+  PROF_NETWORK=""
+  PROF_PORTS=""
+  PROF_READONLY=""
+  PROF_DEST=""
+  PROF_TOOL=""
+  PROF_INSTALL_CMD=""
+  PROF_DEV_CMD=""
+  PROF_TEST_CMD=""
+  PROF_CHECK_CMD=""
+  PROF_BUILD_CMD=""
+  PROF_PRESERVE=""
+}
+
+strip_matching_quotes() {
+  local v="$1"
+  local len="${#v}"
+  if (( len >= 2 )); then
+    local first="${v:0:1}"
+    local last="${v:len-1:1}"
+    if [[ "$first" == '"' && "$last" == '"' ]] || [[ "$first" == "'" && "$last" == "'" ]]; then
+      printf '%s' "${v:1:len-2}"
+      return 0
+    fi
+  fi
+  printf '%s' "$v"
+}
+
+load_profile() {
+  local name="$1"
+  reset_profile
+  local pfile="$DEFAULT_CONFIG_DIR/repos/${name}.env"
+  [[ -f "$pfile" ]] || return 0
+
+  local lineno=0
+  local raw key val
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    lineno=$((lineno + 1))
+    # Trim leading/trailing whitespace
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    [[ -z "$raw" || "$raw" == \#* ]] && continue
+    [[ "$raw" == *=* ]] || die "$pfile:$lineno: expected KEY=VALUE"
+    key="${raw%%=*}"
+    val="${raw#*=}"
+    key="${key%"${key##*[![:space:]]}"}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="$(strip_matching_quotes "$val")"
+
+    case "$key" in
+      IMAGE)       PROF_IMAGE="$val" ;;
+      MEMORY)      PROF_MEMORY="$val" ;;
+      CPUS)        PROF_CPUS="$val" ;;
+      NETWORK)     PROF_NETWORK="$val" ;;
+      PORTS)       PROF_PORTS="$val" ;;
+      READONLY)    PROF_READONLY="$val" ;;
+      DEST)        PROF_DEST="$val" ;;
+      TOOL)        PROF_TOOL="$val" ;;
+      INSTALL_CMD) PROF_INSTALL_CMD="$val" ;;
+      DEV_CMD)     PROF_DEV_CMD="$val" ;;
+      TEST_CMD)    PROF_TEST_CMD="$val" ;;
+      CHECK_CMD)   PROF_CHECK_CMD="$val" ;;
+      BUILD_CMD)   PROF_BUILD_CMD="$val" ;;
+      PRESERVE)    PROF_PRESERVE="$val" ;;
+      *) die "$pfile:$lineno: unknown profile key '$key'" ;;
+    esac
+  done < "$pfile"
+}
+
+# Read-only toolchain detection from repo files (never executes repo code).
+DET_TOOL=""
+DET_IMAGE=""
+DET_INSTALL_CMD=""
+DET_DEV_CMD=""
+DET_TEST_CMD=""
+DET_CHECK_CMD=""
+DET_BUILD_CMD=""
+DET_NEEDS_NODE_MODULES=0
+
+detect_toolchain() {
+  local root="$1"
+  local forced_tool="${2:-}"
+  DET_TOOL=""
+  DET_IMAGE="localhost/dev-base:latest"
+  DET_INSTALL_CMD=""
+  DET_DEV_CMD=""
+  DET_TEST_CMD=""
+  DET_CHECK_CMD=""
+  DET_BUILD_CMD=""
+  DET_NEEDS_NODE_MODULES=0
+
+  local tool="$forced_tool"
+  if [[ -z "$tool" ]]; then
+    if [[ -f "$root/package.json" ]] && grep -qE '"vite-plus"|\bvp (run|i|install|test|check|build)\b' "$root/package.json"; then
+      tool="vp"
+    elif [[ -f "$root/bun.lock" || -f "$root/bun.lockb" ]]; then
+      tool="bun"
+    elif [[ -f "$root/pnpm-lock.yaml" ]]; then
+      tool="pnpm"
+    elif [[ -f "$root/package-lock.json" || -f "$root/package.json" ]]; then
+      tool="npm"
+    elif [[ -f "$root/pyproject.toml" || -f "$root/requirements.txt" ]]; then
+      tool="python"
+    else
+      tool="generic"
+    fi
+  fi
+
+  DET_TOOL="$tool"
+  case "$tool" in
+    vp)
+      DET_IMAGE="localhost/dev-vp:latest"
+      DET_INSTALL_CMD="CI=true vp i"
+      DET_DEV_CMD="vp run dev"
+      DET_TEST_CMD="vp test run"
+      DET_CHECK_CMD="vp run check"
+      DET_BUILD_CMD="vp run build"
+      DET_NEEDS_NODE_MODULES=1
+      ;;
+    bun)
+      DET_IMAGE="localhost/dev-js:latest"
+      DET_INSTALL_CMD="bun install --frozen-lockfile"
+      DET_DEV_CMD="bun run dev"
+      DET_TEST_CMD="bun test"
+      DET_CHECK_CMD="bun run check"
+      DET_BUILD_CMD="bun run build"
+      DET_NEEDS_NODE_MODULES=1
+      ;;
+    pnpm)
+      DET_IMAGE="localhost/dev-js:latest"
+      DET_INSTALL_CMD="pnpm install --frozen-lockfile"
+      DET_DEV_CMD="pnpm dev"
+      DET_TEST_CMD="pnpm test"
+      DET_CHECK_CMD="pnpm check"
+      DET_BUILD_CMD="pnpm build"
+      DET_NEEDS_NODE_MODULES=1
+      ;;
+    npm)
+      DET_IMAGE="localhost/dev-base:latest"
+      DET_INSTALL_CMD="npm ci"
+      DET_DEV_CMD="npm run dev"
+      DET_TEST_CMD="npm test"
+      DET_CHECK_CMD="npm run check"
+      DET_BUILD_CMD="npm run build"
+      DET_NEEDS_NODE_MODULES=1
+      ;;
+    python)
+      DET_IMAGE="localhost/dev-base:latest"
+      DET_INSTALL_CMD=""
+      DET_DEV_CMD=""
+      DET_TEST_CMD="pytest"
+      DET_CHECK_CMD=""
+      DET_BUILD_CMD=""
+      DET_NEEDS_NODE_MODULES=0
+      ;;
+    generic)
+      DET_IMAGE="localhost/dev-base:latest"
+      DET_NEEDS_NODE_MODULES=0
+      ;;
+    *)
+      die "unknown toolchain: $tool"
+      ;;
+  esac
+}
+
+ensure_machine() {
+  if (( DRY_RUN )); then
+    return 0
+  fi
+  init_podman
+  if ! "$PODMAN_BIN" machine info --format '{{.Host.MachineState}}' 2>/dev/null | grep -qi '^running$'; then
+    echo "zbx: starting Podman machine..."
+    "$PODMAN_BIN" machine start
+  fi
+}
+
+container_exists() {
+  if (( DRY_RUN )); then
+    return 1
+  fi
+  init_podman
+  "$PODMAN_BIN" container exists "$(cname "$1")" >/dev/null 2>&1
+}
+
+container_running() {
+  if (( DRY_RUN )); then
+    return 0
+  fi
+  init_podman
+  [[ "$("$PODMAN_BIN" inspect --format '{{.State.Running}}' "$(cname "$1")" 2>/dev/null || echo false)" == "true" ]]
+}
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  else
+    die "need sha256sum or shasum on host"
+  fi
+}
+
+sha256_file() {
+  local f="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$f" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$f" | awk '{print $1}'
+  else
+    die "need sha256sum or shasum on host"
+  fi
+}
+
+compute_install_hash() {
+  local root="$1"
+  local rel f
+  {
+    for rel in package.json pnpm-lock.yaml pnpm-workspace.yaml package-lock.json bun.lock bun.lockb yarn.lock .npmrc; do
+      f="$root/$rel"
+      if [[ -f "$f" ]]; then
+        printf '%s:%s\n' "$rel" "$(sha256_file "$f")"
+      fi
+    done
+  } | sha256_stdin
+}
+
+resolve_images_dir() {
+  if [[ -d "$DEFAULT_CONFIG_DIR/images" ]]; then
+    printf '%s\n' "$DEFAULT_CONFIG_DIR/images"
+  elif [[ -d "$REPO_SHARE_DIR/images" ]]; then
+    printf '%s\n' "$REPO_SHARE_DIR/images"
+  else
+    die "images directory not found (checked $DEFAULT_CONFIG_DIR/images and $REPO_SHARE_DIR/images)"
+  fi
+}
+
+append_port_flag() {
+  local spec="$1"
+  local lport rport
+  if [[ "$spec" == *:* ]]; then
+    lport="${spec%%:*}"
+    rport="${spec#*:}"
+  else
+    lport="$spec"
+    rport="$spec"
+  fi
+  validate_port "$lport"
+  validate_port "$rport"
+  PORT_FLAGS+=(-p "127.0.0.1:${lport}:${rport}")
+}
+
+do_up() {
+  local name="$1"
+  local image="$2"
+  local network="$3"
+  local memory="$4"
+  local cpus="$5"
+  local readonly_fs="$6"
+  shift 6
+
+  validate_name "$name"
+  validate_image "$image"
+  validate_network "$network"
+  validate_memory "$memory"
+  validate_cpus "$cpus"
+
+  local -a PORT_FLAGS=()
+  local spec
+  for spec in "$@"; do
+    [[ -n "$spec" ]] && append_port_flag "$spec"
+  done
+
+  ensure_machine
+  if (( ! DRY_RUN )); then
+    init_podman
+    if ! "$PODMAN_BIN" image exists "$image" >/dev/null 2>&1; then
+      die "image '$image' not found (run: zbx images build all)"
+    fi
+  fi
+
+  local cn
+  cn="$(cname "$name")"
+  if container_exists "$name"; then
+    if ! container_running "$name"; then
+      run_podman start "$cn" >/dev/null
+    fi
+    echo "zbx: ready (existing): $name ($cn)"
+    return 0
+  fi
+
+  local -a extra_flags=()
+  if (( readonly_fs )); then
+    extra_flags+=(
+      --read-only
+      --tmpfs "/home/dev:rw,nosuid,nodev,mode=1777,size=2g"
+      --tmpfs "/work:rw,nosuid,nodev,mode=1777,size=4g"
+    )
+  fi
+
+  # Strict isolation invariants:
+  # - Zero host volume mounts (-v / --mount)
+  # - Zero forwarded SSH agent, sockets, or host env secrets
+  # - Dropped capabilities, no-new-privileges, pid limit, non-root user
+  # - Loopback-only host port bindings (127.0.0.1:<local>:<remote>)
+  run_podman_quiet run -d \
+    --name "$cn" \
+    --hostname "$name" \
+    --network "$network" \
+    --memory "$memory" \
+    --cpus "$cpus" \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges \
+    --pids-limit=512 \
+    --label "zbx=true" \
+    --label "zbx.name=$name" \
+    ${extra_flags[@]+"${extra_flags[@]}"} \
+    ${PORT_FLAGS[@]+"${PORT_FLAGS[@]}"} \
+    "$image" \
+    sleep infinity
+
+  echo "zbx: ready: $name ($cn, image=$image, mem=$memory, cpus=$cpus, ro=$readonly_fs, net=$network)"
+}
+
+build_clean_script() {
+  local dest="$1"
+  local keep_deps="$2"
+  shift 2
+
+  if (( ! keep_deps )); then
+    printf "mkdir -p '%s' && find '%s' -mindepth 1 -maxdepth 1 -exec rm -rf {} +" "$dest" "$dest"
+    return 0
+  fi
+
+  # Preserve every node_modules dir (root and nested workspace packages) plus
+  # explicit relative preserve paths. First pass prunes while deleting files
+  # and symlinks; second pass uses -depth with explicit ! -path guards because
+  # -depth disables -prune in POSIX/GNU find (keeping even empty preserved dirs).
+  local prune="\\( -name node_modules"
+  local dir_guards="! -name node_modules ! -path '*/node_modules/*'"
+  local p
+  for p in "$@"; do
+    [[ -n "$p" ]] || continue
+    validate_relpath "$p"
+    prune+=" -o -path '${dest}/${p}'"
+    dir_guards+=" ! -path '${dest}/${p}' ! -path '${dest}/${p}/*'"
+  done
+  prune+=" \\) -prune"
+
+  printf "mkdir -p '%s' && find '%s' -mindepth 1 %s -o \\( -type f -o -type l \\) -exec rm -f {} + && find '%s' -depth -mindepth 1 -type d %s -exec rmdir {} + 2>/dev/null || true" \
+    "$dest" "$dest" "$prune" "$dest" "$dir_guards"
+}
+
+do_sync() {
+  local name="$1"
+  local repo="$2"
+  local dest="$3"
+  local include_dist="$4"
+  local dirty="$5"
+  local keep_deps="$6"
+  shift 6
+
+  validate_name "$name"
+  validate_dest "$dest"
+  [[ -d "$repo" ]] || die "repo path not found: $repo"
+  git -C "$repo" rev-parse --show-toplevel >/dev/null 2>&1 || die "not a git repository: $repo"
+
+  local root
+  root="$(git -C "$repo" rev-parse --show-toplevel)"
+  local cn
+  cn="$(cname "$name")"
+
+  ensure_machine
+  if (( ! DRY_RUN )); then
+    container_running "$name" || die "sandbox '$name' is not running (run: zbx up --name $name)"
+  fi
+
+  local clean_cmd
+  clean_cmd="$(build_clean_script "$dest" "$keep_deps" "$@")"
+  run_podman exec "$cn" sh -c "$clean_cmd"
+
+  local -a archive_excl=(":!node_modules" ":!**/node_modules")
+  local -a tar_excl=(--exclude='.git' --exclude='./.git' --exclude='node_modules' --exclude='./node_modules' --exclude='*/node_modules' --exclude='./*/node_modules' --exclude='.DS_Store')
+  if (( ! include_dist )); then
+    archive_excl+=(":!dist")
+    tar_excl+=(--exclude='dist' --exclude='./dist')
+  fi
+  local p
+  for p in "$@"; do
+    [[ -n "$p" ]] || continue
+    validate_relpath "$p"
+    archive_excl+=(":!${p}")
+    tar_excl+=(--exclude="$p" --exclude="./$p")
+  done
+
+  if (( dirty )); then
+    if (( DRY_RUN )); then
+      printf '+ (cd %q && git ls-files -z -co --exclude-standard | tar -cf - %s --null -T -) | %q exec -i %q tar -xf - -C %q\n' \
+        "$root" "${tar_excl[*]}" "${PODMAN_BIN:-podman}" "$cn" "$dest"
+      echo "zbx: synced (dirty snapshot, keep_deps=$keep_deps) $root -> $name:$dest"
+      return 0
+    fi
+    init_podman
+    (
+      cd "$root"
+      git ls-files -z -co --exclude-standard \
+        | tar -cf - "${tar_excl[@]}" --null -T -
+    ) | "$PODMAN_BIN" exec -i "$cn" tar -xf - -C "$dest"
+    echo "zbx: synced (dirty snapshot, keep_deps=$keep_deps) $root -> $name:$dest"
+  else
+    local -a pathspecs=(-- . "${archive_excl[@]}")
+    if (( DRY_RUN )); then
+      printf '+ git -C %q archive --format=tar HEAD %s | %q exec -i %q tar -xf - -C %q\n' \
+        "$root" "${pathspecs[*]}" "${PODMAN_BIN:-podman}" "$cn" "$dest"
+      echo "zbx: synced (clean HEAD, keep_deps=$keep_deps) $root -> $name:$dest"
+      return 0
+    fi
+    init_podman
+    git -C "$root" archive --format=tar HEAD "${pathspecs[@]}" \
+      | "$PODMAN_BIN" exec -i "$cn" tar -xf - -C "$dest"
+    echo "zbx: synced (clean HEAD, keep_deps=$keep_deps) $root -> $name:$dest"
+  fi
+}
+
+do_install_if_needed() {
+  local name="$1"
+  local root="$2"
+  local dest="$3"
+  local install_cmd="$4"
+  local needs_nm="$5"
+  local force="$6"
+
+  [[ -n "$install_cmd" ]] || return 0
+
+  local cn
+  cn="$(cname "$name")"
+  local hash_file="/home/dev/.cache/zbx/${name}.install-hash"
+  local want_hash
+  want_hash="$(compute_install_hash "$root")"
+
+  if (( DRY_RUN )); then
+    print_cmd "${PODMAN_BIN:-podman}" exec -w "$dest" "$cn" bash -lc "$install_cmd"
+    return 0
+  fi
+
+  init_podman
+  if (( ! force )); then
+    local have_hash=""
+    local has_nm="1"
+    have_hash="$("$PODMAN_BIN" exec "$cn" sh -c "cat '$hash_file' 2>/dev/null || true")"
+    if (( needs_nm )); then
+      has_nm="$("$PODMAN_BIN" exec "$cn" sh -c "test -d '${dest}/node_modules' && echo 1 || echo 0")"
+    fi
+    if [[ "$has_nm" == "1" && -n "$want_hash" && "$have_hash" == "$want_hash" ]]; then
+      echo "zbx: deps up to date (skipping install)"
+      return 0
+    fi
+  fi
+
+  echo "zbx: installing deps: $install_cmd"
+  "$PODMAN_BIN" exec -w "$dest" "$cn" bash -lc "$install_cmd"
+  "$PODMAN_BIN" exec "$cn" sh -c "mkdir -p /home/dev/.cache/zbx && printf '%s\n' '$want_hash' > '$hash_file'"
+}
+
+run_container_command() {
+  local name="$1"
+  local dest="$2"
+  local cmd_str="$3"
+  local with_trap="$4"
+  local cn
+  cn="$(cname "$name")"
+
+  local -a tty_flags=()
+  if [[ -t 0 && -t 1 ]]; then
+    tty_flags=(-it)
+  else
+    tty_flags=(-i)
+  fi
+
+  # Forward INT/TERM cleanly to the child process group on interactive commands
+  # so dev servers (e.g. vp run dev spawning server + vite) do not linger.
+  local wrapped="$cmd_str"
+  if (( with_trap )); then
+    wrapped="trap 'kill -TERM 0 2>/dev/null || true; wait 2>/dev/null || true; exit 130' INT TERM; $cmd_str"
+  fi
+
+  if (( DRY_RUN )); then
+    print_cmd "${PODMAN_BIN:-podman}" exec "${tty_flags[@]}" -w "$dest" "$cn" bash -lc "$wrapped"
+    return 0
+  fi
+
+  init_podman
+  exec "$PODMAN_BIN" exec "${tty_flags[@]}" -w "$dest" "$cn" bash -lc "$wrapped"
+}
+
+split_words_into_ports() {
+  local str="$1"
+  local -a out=()
+  if [[ -n "$str" ]]; then
+    read -r -a out <<< "$str"
+  fi
+  PROFILE_PORTS_ARR=(${out[@]+"${out[@]}"})
+}
+
+split_words_into_preserve() {
+  local str="$1"
+  local -a out=()
+  if [[ -n "$str" ]]; then
+    read -r -a out <<< "$str"
+  fi
+  PROFILE_PRESERVE_ARR=(${out[@]+"${out[@]}"})
+}
+
+cmd_lifecycle() {
+  local verb="$1"
+  shift
+
+  local name=""
+  local dirty=0
+  local force_install=0
+  local -a extra_args=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dirty) dirty=1; shift ;;
+      --force-install|--force) force_install=1; shift ;;
+      --name) name="${2:-}"; shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      --) shift; extra_args+=("$@"); break ;;
+      -h|--help) usage; exit 0 ;;
+      *) extra_args+=("$1"); shift ;;
+    esac
+  done
+
+  local root
+  root="$(default_repo_root)"
+  if [[ -z "$name" ]]; then
+    name="$(default_name_for_repo "$root")"
+  fi
+  validate_name "$name"
+
+  load_profile "$name"
+  detect_toolchain "$root" "$PROF_TOOL"
+
+  local image="${PROF_IMAGE:-$DET_IMAGE}"
+  local memory="${PROF_MEMORY:-$DEFAULT_MEMORY}"
+  local cpus="${PROF_CPUS:-$DEFAULT_CPUS}"
+  local network="${PROF_NETWORK:-$DEFAULT_NETWORK}"
+  local readonly_fs=0
+  if [[ "$PROF_READONLY" == "1" || "$PROF_READONLY" == "true" ]]; then
+    readonly_fs=1
+  fi
+  local dest="${PROF_DEST:-$DEFAULT_DEST}"
+  local install_cmd="${PROF_INSTALL_CMD:-$DET_INSTALL_CMD}"
+
+  local -a PROFILE_PORTS_ARR=()
+  local -a PROFILE_PRESERVE_ARR=()
+  split_words_into_ports "$PROF_PORTS"
+  split_words_into_preserve "$PROF_PRESERVE"
+
+  do_up "$name" "$image" "$network" "$memory" "$cpus" "$readonly_fs" ${PROFILE_PORTS_ARR[@]+"${PROFILE_PORTS_ARR[@]}"}
+  do_sync "$name" "$root" "$dest" 0 "$dirty" 1 ${PROFILE_PRESERVE_ARR[@]+"${PROFILE_PRESERVE_ARR[@]}"}
+
+  if [[ "$verb" == "install" ]]; then
+    [[ -n "$install_cmd" ]] || die "no install command detected or configured for '$name'"
+    do_install_if_needed "$name" "$root" "$dest" "$install_cmd" "$DET_NEEDS_NODE_MODULES" 1
+    return 0
+  fi
+
+  do_install_if_needed "$name" "$root" "$dest" "$install_cmd" "$DET_NEEDS_NODE_MODULES" "$force_install"
+
+  local run_cmd=""
+  case "$verb" in
+    dev)   run_cmd="${PROF_DEV_CMD:-$DET_DEV_CMD}" ;;
+    test)  run_cmd="${PROF_TEST_CMD:-$DET_TEST_CMD}" ;;
+    check) run_cmd="${PROF_CHECK_CMD:-$DET_CHECK_CMD}" ;;
+    build) run_cmd="${PROF_BUILD_CMD:-$DET_BUILD_CMD}" ;;
+    *) die "internal error: unknown verb '$verb'" ;;
+  esac
+  [[ -n "$run_cmd" ]] || die "no $verb command detected for '$name' (configure it in $DEFAULT_CONFIG_DIR/repos/${name}.env)"
+
+  if (( ${#extra_args[@]} > 0 )); then
+    local arg
+    for arg in "${extra_args[@]}"; do
+      run_cmd+=" $(printf '%q' "$arg")"
+    done
+  fi
+
+  local use_trap=0
+  [[ "$verb" == "dev" ]] && use_trap=1
+  run_container_command "$name" "$dest" "$run_cmd" "$use_trap"
+}
+
+cmd_up() {
+  local name=""
+  local image=""
+  local network=""
+  local memory=""
+  local cpus=""
+  local readonly_fs=-1
+  local -a ports=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="${2:-}"; shift 2 ;;
+      --image) image="${2:-}"; shift 2 ;;
+      --network) network="${2:-}"; shift 2 ;;
+      --memory) memory="${2:-}"; shift 2 ;;
+      --cpus) cpus="${2:-}"; shift 2 ;;
+      --ro|--read-only) readonly_fs=1; shift ;;
+      -p|--port) ports+=("${2:-}"); shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for up: $1" ;;
+    esac
+  done
+
+  local root
+  root="$(default_repo_root)"
+  [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
+  validate_name "$name"
+
+  load_profile "$name"
+  detect_toolchain "$root" "$PROF_TOOL"
+
+  image="${image:-${PROF_IMAGE:-$DET_IMAGE}}"
+  network="${network:-${PROF_NETWORK:-$DEFAULT_NETWORK}}"
+  memory="${memory:-${PROF_MEMORY:-$DEFAULT_MEMORY}}"
+  cpus="${cpus:-${PROF_CPUS:-$DEFAULT_CPUS}}"
+  if (( readonly_fs == -1 )); then
+    if [[ "$PROF_READONLY" == "1" || "$PROF_READONLY" == "true" ]]; then
+      readonly_fs=1
+    else
+      readonly_fs=0
+    fi
+  fi
+  if (( ${#ports[@]} == 0 )) && [[ -n "$PROF_PORTS" ]]; then
+    local -a PROFILE_PORTS_ARR=()
+    split_words_into_ports "$PROF_PORTS"
+    ports=(${PROFILE_PORTS_ARR[@]+"${PROFILE_PORTS_ARR[@]}"})
+  fi
+
+  do_up "$name" "$image" "$network" "$memory" "$cpus" "$readonly_fs" ${ports[@]+"${ports[@]}"}
+}
+
+cmd_sync() {
+  local name=""
+  local repo=""
+  local dest=""
+  local include_dist=0
+  local dirty=0
+  local keep_deps=0
+  local -a preserve=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="${2:-}"; shift 2 ;;
+      --repo) repo="${2:-}"; shift 2 ;;
+      --dest) dest="${2:-}"; shift 2 ;;
+      --include-dist) include_dist=1; shift ;;
+      --dirty) dirty=1; shift ;;
+      --keep-deps) keep_deps=1; shift ;;
+      --preserve) preserve+=("${2:-}"); shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for sync: $1" ;;
+    esac
+  done
+
+  repo="${repo:-$(default_repo_root)}"
+  [[ -n "$name" ]] || name="$(default_name_for_repo "$repo")"
+  validate_name "$name"
+  load_profile "$name"
+  dest="${dest:-${PROF_DEST:-$DEFAULT_DEST}}"
+
+  if (( ${#preserve[@]} == 0 )) && [[ -n "$PROF_PRESERVE" ]]; then
+    local -a PROFILE_PRESERVE_ARR=()
+    split_words_into_preserve "$PROF_PRESERVE"
+    preserve=(${PROFILE_PRESERVE_ARR[@]+"${PROFILE_PRESERVE_ARR[@]}"})
+  fi
+
+  do_sync "$name" "$repo" "$dest" "$include_dist" "$dirty" "$keep_deps" ${preserve[@]+"${preserve[@]}"}
+}
+
+cmd_exec() {
+  local name=""
+  local dir=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="${2:-}"; shift 2 ;;
+      --dir) dir="${2:-}"; shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      --) shift; break ;;
+      -h|--help) usage; exit 0 ;;
+      *) break ;;
+    esac
+  done
+  [[ $# -gt 0 ]] || die "missing command for exec"
+
+  local root
+  root="$(default_repo_root)"
+  [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
+  validate_name "$name"
+  load_profile "$name"
+  dir="${dir:-${PROF_DEST:-$DEFAULT_DEST}}"
+  validate_dest "$dir"
+
+  ensure_machine
+  if (( ! DRY_RUN )); then
+    container_running "$name" || die "sandbox '$name' is not running"
+  fi
+
+  local cn
+  cn="$(cname "$name")"
+  if [[ $# -eq 1 ]]; then
+    run_podman exec -w "$dir" "$cn" bash -lc "$1"
+  else
+    run_podman exec -w "$dir" "$cn" "$@"
+  fi
+}
+
+cmd_shell() {
+  local name=""
+  local dir=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="${2:-}"; shift 2 ;;
+      --dir) dir="${2:-}"; shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for shell: $1" ;;
+    esac
+  done
+
+  local root
+  root="$(default_repo_root)"
+  [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
+  validate_name "$name"
+  load_profile "$name"
+  dir="${dir:-${PROF_DEST:-$DEFAULT_DEST}}"
+  validate_dest "$dir"
+
+  ensure_machine
+  local cn
+  cn="$(cname "$name")"
+  if (( DRY_RUN )); then
+    print_cmd "${PODMAN_BIN:-podman}" exec -it -w "$dir" "$cn" bash -l
+    return 0
+  fi
+  init_podman
+  exec "$PODMAN_BIN" exec -it -w "$dir" "$cn" bash -l
+}
+
+cmd_status() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="${2:-}"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for status: $1" ;;
+    esac
+  done
+
+  init_podman
+  if [[ -n "$name" ]]; then
+    validate_name "$name"
+    "$PODMAN_BIN" ps -a --filter "name=^$(cname "$name")\$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
+    return 0
+  fi
+  echo "=== machine ==="
+  "$PODMAN_BIN" machine list
+  echo "=== sandboxes ==="
+  "$PODMAN_BIN" ps -a --filter "label=zbx=true" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
+}
+
+cmd_down() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="${2:-}"; shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for down: $1" ;;
+    esac
+  done
+
+  local root
+  root="$(default_repo_root)"
+  [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
+  validate_name "$name"
+
+  ensure_machine
+  if (( DRY_RUN )); then
+    run_podman rm -f "$(cname "$name")"
+    return 0
+  fi
+  if container_exists "$name"; then
+    run_podman rm -f "$(cname "$name")" >/dev/null
+    echo "zbx: destroyed: $name"
+  else
+    echo "zbx: not found: $name"
+  fi
+}
+
+build_one_image() {
+  local tag="$1"
+  local file="$2"
+  local ctx="$3"
+  [[ -f "$file" ]] || die "Containerfile not found: $file"
+  ensure_machine
+  run_podman build -t "$tag" -f "$file" "$ctx"
+  echo "zbx: built: $tag"
+}
+
+cmd_images() {
+  local action="${1:-}"
+  shift || true
+  [[ "$action" == "build" ]] || die "usage: zbx images build [base|js|vp|all] [--dry-run]"
+
+  local target="all"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      base|js|vp|all) target="$1"; shift ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for images build: $1" ;;
+    esac
+  done
+
+  local idir
+  idir="$(resolve_images_dir)"
+  case "$target" in
+    base) build_one_image "localhost/dev-base:latest" "$idir/Containerfile.base" "$idir" ;;
+    js)   build_one_image "localhost/dev-js:latest"   "$idir/Containerfile.js"   "$idir" ;;
+    vp)   build_one_image "localhost/dev-vp:latest"   "$idir/Containerfile.vp"   "$idir" ;;
+    all)
+      build_one_image "localhost/dev-base:latest" "$idir/Containerfile.base" "$idir"
+      build_one_image "localhost/dev-js:latest"   "$idir/Containerfile.js"   "$idir"
+      build_one_image "localhost/dev-vp:latest"   "$idir/Containerfile.vp"   "$idir"
+      ;;
+  esac
+}
+
+cmd_machine() {
+  local action="${1:-status}"
+  init_podman
+  case "$action" in
+    start)  "$PODMAN_BIN" machine start ;;
+    stop)   "$PODMAN_BIN" machine stop ;;
+    status) "$PODMAN_BIN" machine list ;;
+    *) die "usage: zbx machine start|stop|status" ;;
+  esac
+}
+
+cmd_doctor() {
+  init_podman
+  echo "zbx: $ZBX_VERSION"
+  echo "podman: $PODMAN_BIN ($("$PODMAN_BIN" --version))"
+  echo "config: $DEFAULT_CONFIG_DIR"
+  echo "images dir: $(resolve_images_dir)"
+  echo "--- machine ---"
+  "$PODMAN_BIN" machine list
+  echo "--- images ---"
+  local img
+  for img in localhost/dev-base:latest localhost/dev-js:latest localhost/dev-vp:latest; do
+    if "$PODMAN_BIN" image exists "$img" >/dev/null 2>&1; then
+      echo "  [ok]      $img"
+    else
+      echo "  [missing] $img"
+    fi
+  done
+}
+
+main() {
+  local sub="${1:-}"
+  if [[ -z "$sub" ]]; then
+    usage
+    exit 1
+  fi
+  shift
+
+  case "$sub" in
+    dev|test|check|build|install) cmd_lifecycle "$sub" "$@" ;;
+    up)      cmd_up "$@" ;;
+    sync)    cmd_sync "$@" ;;
+    exec)    cmd_exec "$@" ;;
+    shell)   cmd_shell "$@" ;;
+    status)  cmd_status "$@" ;;
+    down)    cmd_down "$@" ;;
+    images)  cmd_images "$@" ;;
+    machine) cmd_machine "$@" ;;
+    doctor)  cmd_doctor "$@" ;;
+    version|--version|-v) echo "zbx $ZBX_VERSION" ;;
+    help|--help|-h) usage ;;
+    *) die "unknown command: $sub (run: zbx help)" ;;
+  esac
+}
+
+main "$@"

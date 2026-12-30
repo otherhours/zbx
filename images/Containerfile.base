@@ -1,0 +1,42 @@
+FROM docker.io/library/ubuntu:24.04@sha256:90aa95dc2dc1c90f4757324b71c82f19bcafc69e46b22ac44fa3aeef7541a563
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+ARG NODE_VERSION=24.24.0
+ARG NODE_SHA256=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31
+
+ARG MISE_VERSION=2026.12.12
+ARG MISE_SHA256=f01a98231de5a95604a3efd42b44151abef0017308a4da1caa513ed7551389dd
+
+# Core CLI & Python 3.12 toolchain
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+     ca-certificates curl git jq ripgrep xz-utils \
+     python3 python3-venv python3-pip build-essential \
+  && rm -rf /var/lib/apt/lists/*
+
+# Node 24 LTS (official tarball verified by SHA-256; no pipe-to-shell)
+RUN curl -fsSL -o /tmp/node.tar.xz \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz" \
+  && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
+  && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+  && rm -f /tmp/node.tar.xz
+
+# mise for per-repo toolchains (official tarball verified by SHA-256; no pipe-to-shell)
+RUN curl -fsSL -o /tmp/mise.tar.gz \
+      "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-arm64.tar.gz" \
+  && echo "${MISE_SHA256}  /tmp/mise.tar.gz" | sha256sum -c - \
+  && tar -xzf /tmp/mise.tar.gz -C /tmp \
+  && install -m 0755 /tmp/mise/bin/mise /usr/local/bin/mise \
+  && rm -rf /tmp/mise /tmp/mise.tar.gz
+
+# Non-root user matching typical dev container workflow
+RUN groupadd --gid 1001 dev \
+  && useradd --uid 1001 --gid 1001 --create-home --shell /bin/bash dev \
+  && mkdir -p /work \
+  && chown dev:dev /work
+
+USER dev
+WORKDIR /work
+
+CMD ["sleep", "infinity"]
