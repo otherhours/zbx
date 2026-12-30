@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# zbx: Zero-mount box over Podman or Docker (zero host mounts, zero host runtimes).
+# zbx: Zero-mount box over Podman, Docker, or Tart (zero host mounts).
 # Runs installs, dev servers, tests, and arbitrary commands inside disposable
-# Linux containers without mounting $HOME, sockets, credentials, or repo dirs.
+# Linux containers or macOS VMs without mounting $HOME, sockets, credentials, or repo dirs.
 
 ZBX_VERSION="0.1.0"
 CONTAINER_PREFIX="zbx-"
 DEFAULT_CONFIG_DIR="${ZBX_CONFIG_DIR:-$HOME/.config/zbx}"
 DEFAULT_DEST="/work"
+DEFAULT_TART_DEST="~/work"
 DEFAULT_MEMORY="${ZBX_MEMORY:-4g}"
 DEFAULT_CPUS="${ZBX_CPUS:-4}"
 DEFAULT_NETWORK="bridge"
+DEFAULT_TART_BOOT_TIMEOUT="${ZBX_TART_BOOT_TIMEOUT:-120}"
 
 resolve_script_dir() {
   local src="${BASH_SOURCE[0]}"
@@ -31,7 +33,7 @@ DRY_RUN=0
 
 usage() {
   cat <<'EOF'
-zbx — zero-mount box (Podman or Docker)
+zbx — zero-mount box (Podman, Docker, or Tart)
 
 Usage:
   zbx dev     [--dirty] [--force-install] [--name <n>] [--dry-run] [-- <args...>]
@@ -43,6 +45,7 @@ Usage:
               [--memory 4g] [--cpus 4] [--ro] [--dry-run]
   zbx sync    [--name <n>] [--repo <path>] [--dest /work] [--include-dist] [--dirty]
               [--keep-deps] [--preserve <relpath>]... [--dry-run]
+  zbx pull    [--name <n>] [--dir <guest-dir>] [--dry-run] <remote-path> [local-path]
   zbx exec    [--name <n>] [--dir /work] [--dry-run] [--] <command...>
   zbx shell   [--name <n>] [--dir /work] [--dry-run]
   zbx status  [--name <n>]
@@ -56,14 +59,15 @@ Profiles (host-side only, never read from inside repos):
   ~/.config/zbx/repos/<name>.env
 
 Supported profile keys:
-  IMAGE, MEMORY, CPUS, NETWORK, PORTS, READONLY, DEST, TOOL,
+  ENGINE, IMAGE, MEMORY, CPUS, NETWORK, PORTS, READONLY, DEST, TOOL,
   INSTALL_CMD, DEV_CMD, TEST_CMD, CHECK_CMD, BUILD_CMD, PRESERVE
 
 Environment:
-  ZBX_ENGINE      podman, docker, or path to binary (auto-detects podman then docker)
+  ZBX_ENGINE      podman, docker, tart, or path to binary (auto-detects podman then docker)
   ZBX_CONFIG_DIR  config directory (default: ~/.config/zbx)
   ZBX_MEMORY      default memory limit (default: 4g)
   ZBX_CPUS        default cpu limit (default: 4)
+  ZBX_TART_BOOT_TIMEOUT  seconds to wait for Tart guest agent on boot (default: 120)
 EOF
 }
 
@@ -82,8 +86,17 @@ engine_kind_for() {
   base="$(basename "$bin")"
   case "$base" in
     *docker*) printf 'docker\n' ;;
+    *tart*)   printf 'tart\n' ;;
     *podman*) printf 'podman\n' ;;
     *)        printf 'podman\n' ;;
+  esac
+}
+
+validate_engine() {
+  local eng="${1:-}"
+  case "$eng" in
+    podman|docker|tart) ;;
+    *) die "invalid ENGINE '$eng' (expected podman, docker, or tart)" ;;
   esac
 }
 
@@ -129,6 +142,17 @@ find_engine() {
     fi
     die "ZBX_PODMAN is not executable: $ZBX_PODMAN"
   fi
+  if [[ -n "${PROF_ENGINE:-}" ]]; then
+    validate_engine "$PROF_ENGINE"
+    if resolve_engine_path "$PROF_ENGINE"; then
+      return 0
+    fi
+    if (( DRY_RUN )); then
+      printf '%s\n' "$PROF_ENGINE"
+      return 0
+    fi
+    die "profile ENGINE '$PROF_ENGINE' not found or not executable"
+  fi
   if resolve_engine_path podman; then
     return 0
   fi
@@ -139,7 +163,7 @@ find_engine() {
     printf 'podman\n'
     return 0
   fi
-  die "no container engine found (install Podman or Docker, or set ZBX_ENGINE)"
+  die "no container engine found (install Podman, Docker, or Tart, or set ZBX_ENGINE)"
 }
 
 ENGINE_BIN=""
@@ -151,11 +175,28 @@ init_engine() {
   fi
 }
 
+peek_engine_kind() {
+  if [[ -n "${ENGINE_KIND:-}" ]]; then
+    printf '%s\n' "$ENGINE_KIND"
+  elif [[ -n "${ZBX_ENGINE:-}" ]]; then
+    engine_kind_for "$ZBX_ENGINE"
+  elif [[ -n "${ZBX_PODMAN:-}" ]]; then
+    engine_kind_for "$ZBX_PODMAN"
+  elif [[ -n "${PROF_ENGINE:-}" ]]; then
+    validate_engine "$PROF_ENGINE"
+    printf '%s\n' "$PROF_ENGINE"
+  else
+    printf 'podman\n'
+  fi
+}
+
 dry_engine_label() {
   if [[ -n "${ENGINE_BIN:-}" ]]; then
     printf '%s\n' "$ENGINE_BIN"
   elif [[ -n "${ZBX_ENGINE:-}" ]]; then
     printf '%s\n' "$ZBX_ENGINE"
+  elif [[ -n "${PROF_ENGINE:-}" ]]; then
+    printf '%s\n' "$PROF_ENGINE"
   else
     printf 'podman\n'
   fi
@@ -214,9 +255,69 @@ validate_port() {
 validate_dest() {
   local dest="${1:-}"
   [[ -n "$dest" ]] || die "empty destination directory"
-  [[ "$dest" == /* ]] || die "destination must be absolute inside container: $dest"
-  [[ "$dest" != *".."* ]] || die "destination must not contain '..': $dest"
-  [[ "$dest" =~ ^/[a-zA-Z0-9._/-]+$ ]] || die "invalid characters in destination: $dest"
+  if [[ "$dest" == /* ]]; then
+    [[ "$dest" != *".."* ]] || die "destination must not contain '..': $dest"
+    [[ "$dest" =~ ^/[a-zA-Z0-9._/-]+$ ]] || die "invalid characters in destination: $dest"
+  elif [[ "$dest" == "~/"* ]]; then
+    local rel="${dest#\~/}"
+    [[ -n "$rel" ]] || die "destination must not be bare '~/': $dest"
+    [[ "$rel" != *".."* ]] || die "destination must not contain '..': $dest"
+    [[ "$rel" =~ ^[a-zA-Z0-9._/-]+$ ]] || die "invalid characters in destination: $dest"
+  else
+    die "destination must be absolute or ~/... inside box: $dest"
+  fi
+}
+
+default_dest_for_engine() {
+  if [[ "$(peek_engine_kind)" == "tart" ]]; then
+    printf '%s\n' "$DEFAULT_TART_DEST"
+  else
+    printf '%s\n' "$DEFAULT_DEST"
+  fi
+}
+
+validate_remote_path() {
+  local p="${1:-}"
+  [[ -n "$p" ]] || die "empty remote path"
+  [[ "$p" != -* ]] || die "remote path must not start with '-': $p"
+  [[ "$p" != *'\\'* ]] || die "invalid backslash in remote path: $p"
+  case "/$p/" in
+    */../*) die "remote path must not contain '..': $p" ;;
+  esac
+}
+
+guest_path_shell_expr() {
+  local p="$1"
+  if [[ "$p" == "~/"* ]]; then
+    printf '"$HOME/%s"' "${p#\~/}"
+  else
+    printf "'%s'" "$(printf '%s' "$p" | sed "s/'/'\\\\''/g")"
+  fi
+}
+
+mem_to_mb() {
+  local mem="$1"
+  local num unit mb
+  if [[ "$mem" =~ ^([0-9]+)([bBkKmMgG]?)$ ]]; then
+    num="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[2]}"
+  else
+    die "invalid memory limit: $mem"
+  fi
+  case "$unit" in
+    g|G) mb=$(( num * 1024 )) ;;
+    m|M) mb="$num" ;;
+    k|K) mb=$(( num / 1024 )) ;;
+    b|B|"") mb=$(( num / 1048576 )) ;;
+  esac
+  (( mb >= 1 )) || die "memory limit too small for Tart VM (minimum 1m): $mem"
+  printf '%s\n' "$mb"
+}
+
+cpus_to_int() {
+  local cpus="$1"
+  [[ "$cpus" =~ ^[1-9][0-9]*$ ]] || die "tart requires an integer cpu count (got: $cpus)"
+  printf '%s\n' "$cpus"
 }
 
 validate_relpath() {
@@ -275,6 +376,7 @@ default_name_for_repo() {
 
 # Strict KEY=VALUE parser (never sources files, preventing code execution).
 # Profile values live strictly under $DEFAULT_CONFIG_DIR/repos/<name>.env.
+PROF_ENGINE=""
 PROF_IMAGE=""
 PROF_MEMORY=""
 PROF_CPUS=""
@@ -291,6 +393,7 @@ PROF_BUILD_CMD=""
 PROF_PRESERVE=""
 
 reset_profile() {
+  PROF_ENGINE=""
   PROF_IMAGE=""
   PROF_MEMORY=""
   PROF_CPUS=""
@@ -343,6 +446,7 @@ load_profile() {
     val="$(strip_matching_quotes "$val")"
 
     case "$key" in
+      ENGINE)      validate_engine "$val"; PROF_ENGINE="$val" ;;
       IMAGE)       PROF_IMAGE="$val" ;;
       MEMORY)      PROF_MEMORY="$val" ;;
       CPUS)        PROF_CPUS="$val" ;;
@@ -477,10 +581,14 @@ container_exists() {
     return 1
   fi
   init_engine
+  local cn
+  cn="$(cname "$1")"
   if [[ "$ENGINE_KIND" == "docker" ]]; then
-    "$ENGINE_BIN" container inspect "$(cname "$1")" >/dev/null 2>&1
+    "$ENGINE_BIN" container inspect "$cn" >/dev/null 2>&1
+  elif [[ "$ENGINE_KIND" == "tart" ]]; then
+    "$ENGINE_BIN" list --source local -q 2>/dev/null | grep -Fxq -- "$cn"
   else
-    "$ENGINE_BIN" container exists "$(cname "$1")" >/dev/null 2>&1
+    "$ENGINE_BIN" container exists "$cn" >/dev/null 2>&1
   fi
 }
 
@@ -498,7 +606,117 @@ container_running() {
     return 0
   fi
   init_engine
-  [[ "$("$ENGINE_BIN" inspect --format '{{.State.Running}}' "$(cname "$1")" 2>/dev/null || echo false)" == "true" ]]
+  local cn
+  cn="$(cname "$1")"
+  if [[ "$ENGINE_KIND" == "tart" ]]; then
+    if command -v jq >/dev/null 2>&1; then
+      "$ENGINE_BIN" list --source local --format json 2>/dev/null \
+        | jq -e --arg n "$cn" 'any(.[]?; .Name == $n and (.Running == true or .State == "running"))' >/dev/null 2>&1
+    else
+      "$ENGINE_BIN" list --source local 2>/dev/null \
+        | awk -v n="$cn" 'NR > 1 && $2 == n { ok = ($NF == "running") } END { exit !ok }'
+    fi
+    return $?
+  fi
+  [[ "$("$ENGINE_BIN" inspect --format '{{.State.Running}}' "$cn" 2>/dev/null || echo false)" == "true" ]]
+}
+
+tart_wait_ready() {
+  local name="$1"
+  local cn="$2"
+  local log_file="$3"
+  local vm_pid="${4:-}"
+  local timeout="${ZBX_TART_BOOT_TIMEOUT:-$DEFAULT_TART_BOOT_TIMEOUT}"
+  [[ "$timeout" =~ ^[0-9]+$ ]] || die "invalid ZBX_TART_BOOT_TIMEOUT: $timeout"
+  if (( DRY_RUN )); then
+    print_cmd "$(dry_engine_label)" exec "$cn" true
+    return 0
+  fi
+  local elapsed=0
+  while (( elapsed < timeout )); do
+    if "$ENGINE_BIN" exec "$cn" true >/dev/null 2>&1; then
+      return 0
+    fi
+    if [[ -n "$vm_pid" ]] && ! kill -0 "$vm_pid" 2>/dev/null; then
+      local tail_msg=""
+      [[ -f "$log_file" ]] && tail_msg="$(tail -n 10 "$log_file" 2>/dev/null || true)"
+      if [[ -n "$tail_msg" ]]; then
+        die "Tart VM '$cn' exited during boot (log: $log_file):"$'\n'"$tail_msg"
+      fi
+      die "Tart VM '$cn' exited during boot (see $log_file)"
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
+  die "Tart VM '$cn' did not respond to guest agent within ${timeout}s (see $log_file; ensure base image includes tart-guest-agent)"
+}
+
+tart_start_vm() {
+  local name="$1"
+  local cn="$2"
+  local log_dir="$HOME/.cache/zbx/logs"
+  local log_file="${log_dir}/${cn}.log"
+  if (( DRY_RUN )); then
+    print_cmd "$(dry_engine_label)" run --no-graphics --no-audio --no-usb-accessories --no-clipboard "$cn"
+    tart_wait_ready "$name" "$cn" "$log_file"
+    return 0
+  fi
+  mkdir -p "$log_dir"
+  nohup "$ENGINE_BIN" run \
+    --no-graphics \
+    --no-audio \
+    --no-usb-accessories \
+    --no-clipboard \
+    "$cn" </dev/null >"$log_file" 2>&1 &
+  local vm_pid=$!
+  tart_wait_ready "$name" "$cn" "$log_file" "$vm_pid"
+}
+
+do_up_tart() {
+  local name="$1"
+  local image="$2"
+  local network="$3"
+  local memory="$4"
+  local cpus="$5"
+  local readonly_fs="$6"
+  shift 6
+
+  [[ "$network" == "bridge" ]] || die "tart engine does not support --network $network yet (softnet isolation requires setuid softnet); use --network bridge"
+  (( ! readonly_fs )) || die "tart engine does not support --ro / READONLY"
+  local spec
+  for spec in "$@"; do
+    [[ -z "$spec" ]] || die "tart engine does not support -p / PORTS forwarding yet"
+  done
+
+  local mem_mb cpus_int cn
+  mem_mb="$(mem_to_mb "$memory")"
+  cpus_int="$(cpus_to_int "$cpus")"
+  cn="$(cname "$name")"
+
+  if container_exists "$name"; then
+    if ! container_running "$name"; then
+      echo "zbx: starting existing Tart VM: $cn"
+      tart_start_vm "$name" "$cn"
+    fi
+    echo "zbx: ready (existing): $name ($cn, engine=tart)"
+    return 0
+  fi
+
+  if [[ -z "$image" || "$image" == localhost/dev-* ]]; then
+    die "tart engine requires an explicit macOS VM IMAGE in your profile (or --image <vm-or-oci-image>)"
+  fi
+
+  validate_image "$image"
+  run_engine clone "$image" "$cn"
+  if ! run_engine set "$cn" --cpu "$cpus_int" --memory "$mem_mb"; then
+    if (( ! DRY_RUN )) && container_exists "$name"; then
+      "$ENGINE_BIN" delete "$cn" >/dev/null 2>&1 || true
+    fi
+    exit 1
+  fi
+  echo "zbx: starting Tart VM: $cn (zero host mounts)"
+  tart_start_vm "$name" "$cn"
+  echo "zbx: ready: $name ($cn, engine=tart, image=$image, mem=${mem_mb}MB, cpus=$cpus_int, net=$network)"
 }
 
 sha256_stdin() {
@@ -611,10 +829,17 @@ do_up() {
   shift 6
 
   validate_name "$name"
-  validate_image "$image"
   validate_network "$network"
   validate_memory "$memory"
   validate_cpus "$cpus"
+
+  if [[ "$(peek_engine_kind)" == "tart" ]]; then
+    (( DRY_RUN )) || init_engine
+    do_up_tart "$name" "$image" "$network" "$memory" "$cpus" "$readonly_fs" "$@"
+    return 0
+  fi
+
+  validate_image "$image"
 
   local -a PORT_FLAGS=()
   local -a LOCAL_PORTS=()
@@ -692,8 +917,15 @@ build_clean_script() {
   local keep_deps="$2"
   shift 2
 
+  local dest_init=""
+  local dest_ref="$dest"
+  if [[ "$dest" == "~/"* ]]; then
+    dest_init="d=\"\$HOME/${dest#\~/}\" && "
+    dest_ref="\$d"
+  fi
+
   if (( ! keep_deps )); then
-    printf "mkdir -p '%s' && find '%s' -mindepth 1 -maxdepth 1 -exec rm -rf {} +" "$dest" "$dest"
+    printf "%smkdir -p \"%s\" && find \"%s\" -mindepth 1 -maxdepth 1 -exec rm -rf {} +" "$dest_init" "$dest_ref" "$dest_ref"
     return 0
   fi
 
@@ -707,13 +939,13 @@ build_clean_script() {
   for p in "$@"; do
     [[ -n "$p" ]] || continue
     validate_relpath "$p"
-    prune+=" -o -path '${dest}/${p}'"
-    dir_guards+=" ! -path '${dest}/${p}' ! -path '${dest}/${p}/*'"
+    prune+=" -o -path \"${dest_ref}/${p}\""
+    dir_guards+=" ! -path \"${dest_ref}/${p}\" ! -path \"${dest_ref}/${p}/*\""
   done
   prune+=" \\) -prune"
 
-  printf "mkdir -p '%s' && find '%s' -mindepth 1 %s -o \\( -type f -o -type l \\) -exec rm -f {} + && find '%s' -depth -mindepth 1 -type d %s -exec rmdir {} + 2>/dev/null || true" \
-    "$dest" "$dest" "$prune" "$dest" "$dir_guards"
+  printf "%smkdir -p \"%s\" && find \"%s\" -mindepth 1 %s -o \\( -type f -o -type l \\) -exec rm -f {} + && find \"%s\" -depth -mindepth 1 -type d %s -exec rmdir {} + 2>/dev/null || true" \
+    "$dest_init" "$dest_ref" "$dest_ref" "$prune" "$dest_ref" "$dir_guards"
 }
 
 do_sync() {
@@ -758,32 +990,75 @@ do_sync() {
     tar_excl+=(--exclude="$p" --exclude="./$p")
   done
 
+  local tar_extract_cmd=""
+  if [[ "$dest" == "~/"* ]]; then
+    tar_extract_cmd="d=\"\$HOME/${dest#\~/}\" && mkdir -p \"\$d\" && exec tar -xf - -C \"\$d\""
+  fi
+
   if (( dirty )); then
     if (( DRY_RUN )); then
-      printf '+ (cd %q && git ls-files -z -co --exclude-standard | tar -cf - %s --null -T -) | %q exec -i %q tar -xf - -C %q\n' \
-        "$root" "${tar_excl[*]}" "$(dry_engine_label)" "$cn" "$dest"
+      if [[ -n "$tar_extract_cmd" ]]; then
+        printf '+ (cd %q && git ls-files -z -co --exclude-standard | tar -cf - %s --null -T -) | %q exec -i %q sh -c %q\n' \
+          "$root" "${tar_excl[*]}" "$(dry_engine_label)" "$cn" "$tar_extract_cmd"
+      else
+        printf '+ (cd %q && git ls-files -z -co --exclude-standard | tar -cf - %s --null -T -) | %q exec -i %q tar -xf - -C %q\n' \
+          "$root" "${tar_excl[*]}" "$(dry_engine_label)" "$cn" "$dest"
+      fi
       echo "zbx: synced (dirty snapshot, keep_deps=$keep_deps) $root -> $name:$dest"
       return 0
     fi
     init_engine
-    (
-      cd "$root"
-      git ls-files -z -co --exclude-standard \
-        | tar -cf - "${tar_excl[@]}" --null -T -
-    ) | "$ENGINE_BIN" exec -i "$cn" tar -xf - -C "$dest"
+    if [[ -n "$tar_extract_cmd" ]]; then
+      (
+        cd "$root"
+        git ls-files -z -co --exclude-standard \
+          | tar -cf - "${tar_excl[@]}" --null -T -
+      ) | "$ENGINE_BIN" exec -i "$cn" sh -c "$tar_extract_cmd"
+    else
+      (
+        cd "$root"
+        git ls-files -z -co --exclude-standard \
+          | tar -cf - "${tar_excl[@]}" --null -T -
+      ) | "$ENGINE_BIN" exec -i "$cn" tar -xf - -C "$dest"
+    fi
     echo "zbx: synced (dirty snapshot, keep_deps=$keep_deps) $root -> $name:$dest"
   else
     local -a pathspecs=(-- . "${archive_excl[@]}")
     if (( DRY_RUN )); then
-      printf '+ git -C %q archive --format=tar HEAD %s | %q exec -i %q tar -xf - -C %q\n' \
-        "$root" "${pathspecs[*]}" "$(dry_engine_label)" "$cn" "$dest"
+      if [[ -n "$tar_extract_cmd" ]]; then
+        printf '+ git -C %q archive --format=tar HEAD %s | %q exec -i %q sh -c %q\n' \
+          "$root" "${pathspecs[*]}" "$(dry_engine_label)" "$cn" "$tar_extract_cmd"
+      else
+        printf '+ git -C %q archive --format=tar HEAD %s | %q exec -i %q tar -xf - -C %q\n' \
+          "$root" "${pathspecs[*]}" "$(dry_engine_label)" "$cn" "$dest"
+      fi
       echo "zbx: synced (clean HEAD, keep_deps=$keep_deps) $root -> $name:$dest"
       return 0
     fi
     init_engine
-    git -C "$root" archive --format=tar HEAD "${pathspecs[@]}" \
-      | "$ENGINE_BIN" exec -i "$cn" tar -xf - -C "$dest"
+    if [[ -n "$tar_extract_cmd" ]]; then
+      git -C "$root" archive --format=tar HEAD "${pathspecs[@]}" \
+        | "$ENGINE_BIN" exec -i "$cn" sh -c "$tar_extract_cmd"
+    else
+      git -C "$root" archive --format=tar HEAD "${pathspecs[@]}" \
+        | "$ENGINE_BIN" exec -i "$cn" tar -xf - -C "$dest"
+    fi
     echo "zbx: synced (clean HEAD, keep_deps=$keep_deps) $root -> $name:$dest"
+  fi
+}
+
+guest_exec_in_dir() {
+  local cn="$1"
+  local dest="$2"
+  local cmd_str="$3"
+  local kind
+  kind="$(peek_engine_kind)"
+  if [[ "$kind" == "tart" ]]; then
+    local d_expr
+    d_expr="$(guest_path_shell_expr "$dest")"
+    "$ENGINE_BIN" exec "$cn" bash -lc "cd ${d_expr} && ${cmd_str}"
+  else
+    "$ENGINE_BIN" exec -w "$dest" "$cn" bash -lc "$cmd_str"
   fi
 }
 
@@ -797,14 +1072,26 @@ do_install_if_needed() {
 
   [[ -n "$install_cmd" ]] || return 0
 
-  local cn
+  local cn kind hash_dir hash_file want_hash
   cn="$(cname "$name")"
-  local hash_file="/home/dev/.cache/zbx/${name}.install-hash"
-  local want_hash
+  kind="$(peek_engine_kind)"
+  if [[ "$kind" == "tart" ]]; then
+    hash_dir="\$HOME/.cache/zbx"
+    hash_file="${hash_dir}/${name}.install-hash"
+  else
+    hash_dir="/home/dev/.cache/zbx"
+    hash_file="${hash_dir}/${name}.install-hash"
+  fi
   want_hash="$(compute_install_hash "$root")"
 
   if (( DRY_RUN )); then
-    print_cmd "$(dry_engine_label)" exec -w "$dest" "$cn" bash -lc "$install_cmd"
+    if [[ "$kind" == "tart" ]]; then
+      local d_expr
+      d_expr="$(guest_path_shell_expr "$dest")"
+      print_cmd "$(dry_engine_label)" exec "$cn" bash -lc "cd ${d_expr} && ${install_cmd}"
+    else
+      print_cmd "$(dry_engine_label)" exec -w "$dest" "$cn" bash -lc "$install_cmd"
+    fi
     return 0
   fi
 
@@ -812,9 +1099,11 @@ do_install_if_needed() {
   if (( ! force )); then
     local have_hash=""
     local has_nm="1"
-    have_hash="$("$ENGINE_BIN" exec "$cn" sh -c "cat '$hash_file' 2>/dev/null || true")"
+    have_hash="$("$ENGINE_BIN" exec "$cn" sh -c "cat \"$hash_file\" 2>/dev/null || true")"
     if (( needs_nm )); then
-      has_nm="$("$ENGINE_BIN" exec "$cn" sh -c "test -d '${dest}/node_modules' && echo 1 || echo 0")"
+      local dest_expr
+      dest_expr="$(guest_path_shell_expr "$dest")"
+      has_nm="$("$ENGINE_BIN" exec "$cn" sh -c "test -d ${dest_expr}/node_modules && echo 1 || echo 0")"
     fi
     if [[ "$has_nm" == "1" && -n "$want_hash" && "$have_hash" == "$want_hash" ]]; then
       echo "zbx: deps up to date (skipping install)"
@@ -823,8 +1112,8 @@ do_install_if_needed() {
   fi
 
   echo "zbx: installing deps: $install_cmd"
-  "$ENGINE_BIN" exec -w "$dest" "$cn" bash -lc "$install_cmd"
-  "$ENGINE_BIN" exec "$cn" sh -c "mkdir -p /home/dev/.cache/zbx && printf '%s\n' '$want_hash' > '$hash_file'"
+  guest_exec_in_dir "$cn" "$dest" "$install_cmd"
+  "$ENGINE_BIN" exec "$cn" sh -c "mkdir -p \"$hash_dir\" && printf '%s\n' '$want_hash' > \"$hash_file\""
 }
 
 run_container_command() {
@@ -832,8 +1121,9 @@ run_container_command() {
   local dest="$2"
   local cmd_str="$3"
   local with_trap="$4"
-  local cn
+  local cn kind
   cn="$(cname "$name")"
+  kind="$(peek_engine_kind)"
 
   local -a tty_flags=()
   if [[ -t 0 && -t 1 ]]; then
@@ -847,6 +1137,18 @@ run_container_command() {
   local wrapped="$cmd_str"
   if (( with_trap )); then
     wrapped="trap 'kill -TERM 0 2>/dev/null || true; wait 2>/dev/null || true; exit 130' INT TERM; $cmd_str"
+  fi
+
+  if [[ "$kind" == "tart" ]]; then
+    local d_expr
+    d_expr="$(guest_path_shell_expr "$dest")"
+    local tart_cmd="cd ${d_expr} && ${wrapped}"
+    if (( DRY_RUN )); then
+      print_cmd "$(dry_engine_label)" exec "${tty_flags[@]}" "$cn" bash -lc "$tart_cmd"
+      return 0
+    fi
+    init_engine
+    exec "$ENGINE_BIN" exec "${tty_flags[@]}" "$cn" bash -lc "$tart_cmd"
   fi
 
   if (( DRY_RUN )); then
@@ -908,6 +1210,9 @@ cmd_lifecycle() {
   detect_toolchain "$root" "$PROF_TOOL"
 
   local image="${PROF_IMAGE:-$DET_IMAGE}"
+  if [[ "$(peek_engine_kind)" == "tart" && -z "$PROF_IMAGE" ]]; then
+    image=""
+  fi
   local memory="${PROF_MEMORY:-$DEFAULT_MEMORY}"
   local cpus="${PROF_CPUS:-$DEFAULT_CPUS}"
   local network="${PROF_NETWORK:-$DEFAULT_NETWORK}"
@@ -915,7 +1220,7 @@ cmd_lifecycle() {
   if [[ "$PROF_READONLY" == "1" || "$PROF_READONLY" == "true" ]]; then
     readonly_fs=1
   fi
-  local dest="${PROF_DEST:-$DEFAULT_DEST}"
+  local dest="${PROF_DEST:-$(default_dest_for_engine)}"
   local install_cmd="${PROF_INSTALL_CMD:-$DET_INSTALL_CMD}"
 
   local -a PROFILE_PORTS_ARR=()
@@ -988,7 +1293,13 @@ cmd_up() {
   load_profile "$name"
   detect_toolchain "$root" "$PROF_TOOL"
 
-  image="${image:-${PROF_IMAGE:-$DET_IMAGE}}"
+  if [[ -z "$image" ]]; then
+    if [[ -n "$PROF_IMAGE" ]]; then
+      image="$PROF_IMAGE"
+    elif [[ "$(peek_engine_kind)" != "tart" ]]; then
+      image="$DET_IMAGE"
+    fi
+  fi
   network="${network:-${PROF_NETWORK:-$DEFAULT_NETWORK}}"
   memory="${memory:-${PROF_MEMORY:-$DEFAULT_MEMORY}}"
   cpus="${cpus:-${PROF_CPUS:-$DEFAULT_CPUS}}"
@@ -1036,7 +1347,7 @@ cmd_sync() {
   [[ -n "$name" ]] || name="$(default_name_for_repo "$repo")"
   validate_name "$name"
   load_profile "$name"
-  dest="${dest:-${PROF_DEST:-$DEFAULT_DEST}}"
+  dest="${dest:-${PROF_DEST:-$(default_dest_for_engine)}}"
 
   if (( ${#preserve[@]} == 0 )) && [[ -n "$PROF_PRESERVE" ]]; then
     local -a PROFILE_PRESERVE_ARR=()
@@ -1045,6 +1356,88 @@ cmd_sync() {
   fi
 
   do_sync "$name" "$repo" "$dest" "$include_dist" "$dirty" "$keep_deps" ${preserve[@]+"${preserve[@]}"}
+}
+
+cmd_pull() {
+  local name=""
+  local dir=""
+  local -a positional=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="${2:-}"; shift 2 ;;
+      --dir) dir="${2:-}"; shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      --) shift; positional+=("$@"); break ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "unknown option for pull: $1" ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+  (( ${#positional[@]} >= 1 && ${#positional[@]} <= 2 )) || die "usage: zbx pull [--name <n>] [--dir <guest-dir>] [--dry-run] <remote-path> [local-path]"
+
+  local remote_path="${positional[0]}"
+  validate_remote_path "$remote_path"
+  local local_path="${positional[1]:-./$(basename "$remote_path")}"
+  if [[ -d "$local_path" ]]; then
+    local_path="${local_path%/}/$(basename "$remote_path")"
+  fi
+
+  local root
+  root="$(default_repo_root)"
+  [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
+  validate_name "$name"
+  load_profile "$name"
+  dir="${dir:-${PROF_DEST:-$(default_dest_for_engine)}}"
+  validate_dest "$dir"
+
+  local resolved_remote
+  if [[ "$remote_path" == /* || "$remote_path" == "~/"* ]]; then
+    resolved_remote="$remote_path"
+  else
+    resolved_remote="${dir%/}/${remote_path}"
+  fi
+
+  local remote_script
+  if [[ "$resolved_remote" == "~/"* ]]; then
+    local rel_esc
+    rel_esc="$(printf '%s' "${resolved_remote#\~/}" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g')"
+    remote_script="p=\"\$HOME/${rel_esc}\"; if [ ! -f \"\$p\" ]; then echo \"zbx: remote file not found: \$p\" >&2; exit 1; fi; exec cat \"\$p\""
+  else
+    remote_script="if [ ! -f \"\$1\" ]; then echo \"zbx: remote file not found: \$1\" >&2; exit 1; fi; exec cat \"\$1\""
+  fi
+
+  ensure_machine
+  if (( ! DRY_RUN )); then
+    container_running "$name" || die "box '$name' is not running"
+  fi
+
+  local cn
+  cn="$(cname "$name")"
+  if (( DRY_RUN )); then
+    if [[ "$resolved_remote" == "~/"* ]]; then
+      printf '+ %q exec -i %q sh -c %q > %q\n' "$(dry_engine_label)" "$cn" "$remote_script" "$local_path"
+    else
+      printf '+ %q exec -i %q sh -c %q _ %q > %q\n' "$(dry_engine_label)" "$cn" "$remote_script" "$resolved_remote" "$local_path"
+    fi
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$local_path")"
+  local tmp_out="${local_path}.zbx-tmp.$$"
+  init_engine
+  if [[ "$resolved_remote" == "~/"* ]]; then
+    if ! "$ENGINE_BIN" exec -i "$cn" sh -c "$remote_script" >"$tmp_out"; then
+      rm -f "$tmp_out"
+      exit 1
+    fi
+  else
+    if ! "$ENGINE_BIN" exec -i "$cn" sh -c "$remote_script" _ "$resolved_remote" >"$tmp_out"; then
+      rm -f "$tmp_out"
+      exit 1
+    fi
+  fi
+  mv "$tmp_out" "$local_path"
+  echo "zbx: pulled $name:$resolved_remote -> $local_path"
 }
 
 cmd_exec() {
@@ -1067,7 +1460,7 @@ cmd_exec() {
   [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
   validate_name "$name"
   load_profile "$name"
-  dir="${dir:-${PROF_DEST:-$DEFAULT_DEST}}"
+  dir="${dir:-${PROF_DEST:-$(default_dest_for_engine)}}"
   validate_dest "$dir"
 
   ensure_machine
@@ -1075,8 +1468,25 @@ cmd_exec() {
     container_running "$name" || die "box '$name' is not running"
   fi
 
-  local cn
+  local cn kind
   cn="$(cname "$name")"
+  kind="$(peek_engine_kind)"
+  if [[ "$kind" == "tart" ]]; then
+    local d_expr cmd_str=""
+    d_expr="$(guest_path_shell_expr "$dir")"
+    if [[ $# -eq 1 ]]; then
+      cmd_str="$1"
+    else
+      local arg
+      for arg in "$@"; do
+        cmd_str+="$(quote_arg "$arg") "
+      done
+      cmd_str="${cmd_str% }"
+    fi
+    run_engine exec "$cn" bash -lc "cd ${d_expr} && ${cmd_str}"
+    return 0
+  fi
+
   if [[ $# -eq 1 ]]; then
     run_engine exec -w "$dir" "$cn" bash -lc "$1"
   else
@@ -1102,12 +1512,23 @@ cmd_shell() {
   [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
   validate_name "$name"
   load_profile "$name"
-  dir="${dir:-${PROF_DEST:-$DEFAULT_DEST}}"
+  dir="${dir:-${PROF_DEST:-$(default_dest_for_engine)}}"
   validate_dest "$dir"
 
   ensure_machine
-  local cn
+  local cn kind
   cn="$(cname "$name")"
+  kind="$(peek_engine_kind)"
+  if [[ "$kind" == "tart" ]]; then
+    local d_expr
+    d_expr="$(guest_path_shell_expr "$dir")"
+    if (( DRY_RUN )); then
+      print_cmd "$(dry_engine_label)" exec -it "$cn" bash -lc "cd ${d_expr} && exec bash -l"
+      return 0
+    fi
+    init_engine
+    exec "$ENGINE_BIN" exec -it "$cn" bash -lc "cd ${d_expr} && exec bash -l"
+  fi
   if (( DRY_RUN )); then
     print_cmd "$(dry_engine_label)" exec -it -w "$dir" "$cn" bash -l
     return 0
@@ -1126,9 +1547,23 @@ cmd_status() {
     esac
   done
 
-  init_engine
   if [[ -n "$name" ]]; then
     validate_name "$name"
+    load_profile "$name"
+  fi
+  init_engine
+  if [[ "$ENGINE_KIND" == "tart" ]]; then
+    echo "=== vms ==="
+    if [[ -n "$name" ]]; then
+      local cn
+      cn="$(cname "$name")"
+      "$ENGINE_BIN" list --source local | awk -v n="$cn" 'NR == 1 || $2 == n'
+    else
+      "$ENGINE_BIN" list --source local | awk -v p="$CONTAINER_PREFIX" 'NR == 1 || index($2, p) == 1'
+    fi
+    return 0
+  fi
+  if [[ -n "$name" ]]; then
     "$ENGINE_BIN" ps -a --filter "name=^$(cname "$name")\$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
     return 0
   fi
@@ -1155,14 +1590,34 @@ cmd_down() {
   root="$(default_repo_root)"
   [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
   validate_name "$name"
+  load_profile "$name"
 
   ensure_machine
+  local cn
+  cn="$(cname "$name")"
+  if [[ "$(peek_engine_kind)" == "tart" ]]; then
+    if (( DRY_RUN )); then
+      run_engine stop "$cn"
+      run_engine delete "$cn"
+      return 0
+    fi
+    if container_exists "$name"; then
+      if container_running "$name"; then
+        "$ENGINE_BIN" stop "$cn" >/dev/null 2>&1 || true
+      fi
+      run_engine_quiet delete "$cn"
+      echo "zbx: destroyed: $name ($cn)"
+    else
+      echo "zbx: not found: $name"
+    fi
+    return 0
+  fi
   if (( DRY_RUN )); then
-    run_engine rm -f "$(cname "$name")"
+    run_engine rm -f "$cn"
     return 0
   fi
   if container_exists "$name"; then
-    run_engine_quiet rm -f "$(cname "$name")"
+    run_engine_quiet rm -f "$cn"
     echo "zbx: destroyed: $name"
   else
     echo "zbx: not found: $name"
@@ -1183,6 +1638,10 @@ cmd_images() {
   local action="${1:-}"
   shift || true
   [[ "$action" == "build" ]] || die "usage: zbx images build [base|js|vp|all] [--dry-run]"
+
+  if [[ "$(peek_engine_kind)" == "tart" ]]; then
+    die "zbx images build is for container engines (Podman/Docker); for Tart, pull or create a macOS VM image directly (e.g. tart clone ghcr.io/cirruslabs/macos-sequoia-base:latest <name>)"
+  fi
 
   local target="all"
   while [[ $# -gt 0 ]]; do
@@ -1227,6 +1686,11 @@ cmd_doctor() {
   echo "zbx: $ZBX_VERSION"
   echo "engine: $ENGINE_KIND ($ENGINE_BIN, $("$ENGINE_BIN" --version))"
   echo "config: $DEFAULT_CONFIG_DIR"
+  if [[ "$ENGINE_KIND" == "tart" ]]; then
+    echo "--- vms ---"
+    "$ENGINE_BIN" list --source local
+    return 0
+  fi
   echo "images dir: $(resolve_images_dir)"
   if [[ "$ENGINE_KIND" == "podman" ]]; then
     echo "--- machine ---"
@@ -1258,6 +1722,7 @@ main() {
     dev|test|check|build|install) cmd_lifecycle "$sub" "$@" ;;
     up)      cmd_up "$@" ;;
     sync)    cmd_sync "$@" ;;
+    pull)    cmd_pull "$@" ;;
     exec)    cmd_exec "$@" ;;
     shell)   cmd_shell "$@" ;;
     status)  cmd_status "$@" ;;

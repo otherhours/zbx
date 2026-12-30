@@ -73,6 +73,7 @@ When you run `zbx dev` (or `test`, `check`, `build`), it does four steps in orde
 | `zbx build [--dirty] [-- <args...>]` | Same flow, runs build command |
 | `zbx install [--dirty] [--force]` | Up, sync (keeping deps), force install |
 | `zbx sync [--dirty] [--keep-deps] [--preserve <relpath>] [--include-dist]` | Copy repo files into an already running box |
+| `zbx pull [--name <n>] [--dir <guest-dir>] <remote-path> [local-path]` | Copy a single built artifact file out of a running box |
 | `zbx up [--name <n>] [--image <img>] [-p local[:remote]]... [--network bridge\|none] [--memory 4g] [--cpus 4] [--ro]` | Create or restart a box without syncing or running a command |
 | `zbx exec [--dir /work] -- <command...>` | Run one command inside the running box |
 | `zbx shell [--dir /work]` | Open an interactive bash shell inside the box |
@@ -123,7 +124,25 @@ CHECK_CMD="vp run check"
 BUILD_CMD="vp run build"
 ```
 
-Supported keys: `IMAGE`, `MEMORY`, `CPUS`, `NETWORK`, `PORTS`, `READONLY`, `DEST`, `TOOL`, `INSTALL_CMD`, `DEV_CMD`, `TEST_CMD`, `CHECK_CMD`, `BUILD_CMD`, `PRESERVE`.
+Supported keys: `ENGINE`, `IMAGE`, `MEMORY`, `CPUS`, `NETWORK`, `PORTS`, `READONLY`, `DEST`, `TOOL`, `INSTALL_CMD`, `DEV_CMD`, `TEST_CMD`, `CHECK_CMD`, `BUILD_CMD`, `PRESERVE`.
+
+### Using Tart for macOS VM builds
+
+`zbx` can also drive [Tart](https://tart.run) macOS VMs on Apple Silicon (`ENGINE="tart"` or `ZBX_ENGINE=tart`). It clones your explicit macOS VM base image, runs headless with `--no-graphics --no-audio --no-usb-accessories --no-clipboard` and zero `--dir` host mounts, syncs into `~/work` over `tart exec -i`, and lets you copy outputs back with `zbx pull`:
+
+```sh
+# ~/.config/zbx/repos/aide-mac.env
+ENGINE="tart"
+IMAGE="aide-macos-base"
+MEMORY="8g"
+CPUS="4"
+BUILD_CMD="vp run dist:desktop:artifact --platform mac --target dmg --arch arm64"
+```
+
+Current Tart backend limits:
+- `IMAGE` is required (container defaults like `localhost/dev-*` are rejected) and the base image must include `tart-guest-agent`.
+- `PORTS` / `-p`, `--ro`, and `--network none` are rejected until supported without `sudo` (`softnet` isolation requires setuid `softnet`).
+- Apple's macOS license limits a Mac host to **2 running macOS VMs** at once.
 
 ### Port and profile gotchas
 
