@@ -1,3 +1,5 @@
+![zbx — zero-mount box](assets/social-preview.png)
+
 # zbx
 
 Zero-mount box for running repos in containers (Podman or Docker).
