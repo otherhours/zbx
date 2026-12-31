@@ -1886,7 +1886,7 @@ fi
 
 # Test 30: Python unit & live integration tests directly exercising images/zbx-egress-proxy.py
 if command -v python3 >/dev/null 2>&1; then
-  if python3 - "$ROOT/images/zbx-egress-proxy.py" "$TMP" <<'PYEOF'
+  if python3 -B - "$ROOT/images/zbx-egress-proxy.py" "$TMP" <<'PYEOF'
 import http.client
 import http.server
 import importlib.util
@@ -2273,6 +2273,314 @@ PYEOF
   else
     fail "images/zbx-egress-proxy.py unit & live proxy/gateway tests failed"
   fi
+fi
+
+
+# Test 21: zbx diff with guest dir WITHOUT .git (the zbx sync case)
+DIFF_STUB="$TMP/podman-diff-stub"
+cat > "$DIFF_STUB" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${DIFF_STUB_LOG:-}" ]]; then
+  echo "STUB: $*" >> "$DIFF_STUB_LOG"
+fi
+if [[ "$1" == "machine" && "$2" == "info" ]]; then
+  echo "running"
+  exit 0
+fi
+if [[ "$1" == "inspect" ]]; then
+  echo "true"
+  exit 0
+fi
+if [[ "$1" == "exec" ]]; then
+  shift
+  if [[ "$1" == "-i" ]]; then
+    shift
+  fi
+  shift # container name
+  if [[ -n "${DIFF_EVIL_TAR:-}" ]]; then
+    cat "$DIFF_EVIL_TAR"
+    exit 0
+  fi
+  if [[ "$1" == "sh" && "$2" == "-c" ]]; then
+    sh -c "$3" "${@:4}"
+    exit $?
+  fi
+fi
+exit 0
+EOF
+chmod +x "$DIFF_STUB"
+
+DIFF_REPO="$TMP/diff-repo"
+mkdir -p "$DIFF_REPO/src/dist" "$DIFF_REPO/dist" "$DIFF_REPO/node_modules/rootpkg" "$DIFF_REPO/apps/web/node_modules/pkg" "$DIFF_REPO/.t3" "$DIFF_REPO/docs"
+printf 'hello\nworld\n' > "$DIFF_REPO/README.md"
+printf 'export const v = 1;\n' > "$DIFF_REPO/src/app.ts"
+printf 'export const keep = true;\n' > "$DIFF_REPO/src/dist/keep.ts"
+printf 'delete me\n' > "$DIFF_REPO/removed.txt"
+printf '*.log\nforced.txt\n' > "$DIFF_REPO/.gitignore"
+printf 'tracked-before\n' > "$DIFF_REPO/forced.txt"
+printf 'root-dist-v1\n' > "$DIFF_REPO/dist/bundle.js"
+printf 'root-nm-v1\n' > "$DIFF_REPO/node_modules/rootpkg/index.js"
+printf 'nested-nm-v1\n' > "$DIFF_REPO/apps/web/node_modules/pkg/index.js"
+printf 't3-v1\n' > "$DIFF_REPO/.t3/state.db"
+ln -s ../README.md "$DIFF_REPO/docs/readme-link.md"
+printf '#!/bin/sh\necho ok\n' > "$DIFF_REPO/script.sh"
+chmod 755 "$DIFF_REPO/script.sh"
+
+git -C "$DIFF_REPO" init -q
+git -C "$DIFF_REPO" config user.email test@example.com
+git -C "$DIFF_REPO" config user.name Test
+git -C "$DIFF_REPO" add -f -A
+git -C "$DIFF_REPO" commit -q -m init
+
+# Configure host-side profile with PRESERVE=.t3
+DIFF_CFG="$TMP/diffcfg"
+mkdir -p "$DIFF_CFG/repos"
+cat > "$DIFF_CFG/repos/diff-repo.env" <<'EOF'
+PRESERVE=".t3"
+EOF
+
+# Create guest workspace WITHOUT .git (mirroring zbx sync)
+GUEST_NOGIT="$TMP/guest-nogit"
+mkdir -p "$GUEST_NOGIT"
+cp -R "$DIFF_REPO/." "$GUEST_NOGIT/"
+rm -rf "$GUEST_NOGIT/.git"
+
+# Make guest changes: modify, add, delete, modify excluded dirs, add gitignored file
+printf 'hello\nfrom box\n' > "$GUEST_NOGIT/README.md"
+printf 'export const added = 42;\n' > "$GUEST_NOGIT/src/added.ts"
+rm -f "$GUEST_NOGIT/removed.txt"
+printf 'tracked-after\n' > "$GUEST_NOGIT/forced.txt"
+printf 'ignored-log\n' > "$GUEST_NOGIT/debug.log"
+printf 'root-dist-v2\n' > "$GUEST_NOGIT/dist/bundle.js"
+printf 'new-dist-file\n' > "$GUEST_NOGIT/dist/extra.js"
+printf 'root-nm-v2\n' > "$GUEST_NOGIT/node_modules/rootpkg/index.js"
+printf 'nested-nm-v2\n' > "$GUEST_NOGIT/apps/web/node_modules/pkg/index.js"
+printf 't3-v2\n' > "$GUEST_NOGIT/.t3/state.db"
+printf 't3-new\n' > "$GUEST_NOGIT/.t3/wal"
+printf 'ds-junk\n' > "$GUEST_NOGIT/.DS_Store"
+printf 'ds-nested\n' > "$GUEST_NOGIT/src/.DS_Store"
+
+DIFF_OUT="$(cd "$DIFF_REPO" && ZBX_ENGINE="$DIFF_STUB" ZBX_CONFIG_DIR="$DIFF_CFG" bash "$ZBX" diff --dest "$GUEST_NOGIT")"
+assert_contains "$DIFF_OUT" "diff --git a/README.md b/README.md" "diff captures modified file (no .git guest)"
+assert_contains "$DIFF_OUT" "+from box" "diff includes modified content"
+assert_contains "$DIFF_OUT" "diff --git a/src/added.ts b/src/added.ts" "diff captures added file"
+assert_contains "$DIFF_OUT" "new file mode 100644" "diff marks added file as new file"
+assert_contains "$DIFF_OUT" "diff --git a/removed.txt b/removed.txt" "diff captures deleted file"
+assert_contains "$DIFF_OUT" "deleted file mode 100644" "diff marks deleted file as deleted"
+assert_contains "$DIFF_OUT" "diff --git a/forced.txt b/forced.txt" "diff captures edits to tracked gitignored file"
+assert_not_contains "$DIFF_OUT" "zbx:" "stdout has zero zbx banners for clean piping"
+assert_not_contains "$DIFF_OUT" "node_modules" "diff excludes root and nested node_modules"
+assert_not_contains "$DIFF_OUT" "dist/bundle.js" "diff excludes top-level dist by default"
+assert_not_contains "$DIFF_OUT" "dist/extra.js" "diff excludes new files in top-level dist by default"
+assert_not_contains "$DIFF_OUT" "src/dist/keep.ts" "diff does not falsely delete nested src/dist"
+assert_not_contains "$DIFF_OUT" ".t3/" "diff excludes profile PRESERVE path (.t3)"
+assert_not_contains "$DIFF_OUT" ".DS_Store" "diff excludes root and nested .DS_Store"
+assert_not_contains "$DIFF_OUT" "debug.log" "diff respects .gitignore for untracked guest files"
+assert_not_contains "$DIFF_OUT" "script.sh" "diff preserves executable bit without spurious mode change"
+assert_not_contains "$DIFF_OUT" "readme-link.md" "diff allows valid relative symlinks inside repo"
+
+if printf '%s\n' "$DIFF_OUT" | git -C "$DIFF_REPO" apply --check -; then
+  ok "piping zbx diff directly into git apply --check succeeds (no .git guest)"
+else
+  fail "git apply --check failed on zbx diff output (no .git guest)"
+fi
+
+# --include-dist includes top-level dist changes while still excluding node_modules/.t3/.DS_Store
+DIFF_DIST="$(cd "$DIFF_REPO" && ZBX_ENGINE="$DIFF_STUB" ZBX_CONFIG_DIR="$DIFF_CFG" bash "$ZBX" diff --dest "$GUEST_NOGIT" --include-dist)"
+assert_contains "$DIFF_DIST" "diff --git a/dist/bundle.js b/dist/bundle.js" "--include-dist includes modified dist files"
+assert_contains "$DIFF_DIST" "diff --git a/dist/extra.js b/dist/extra.js" "--include-dist includes added dist files"
+assert_not_contains "$DIFF_DIST" "node_modules" "--include-dist still excludes node_modules"
+assert_not_contains "$DIFF_DIST" ".t3/" "--include-dist still excludes PRESERVE paths"
+
+# Test 22: zbx diff with guest dir WITH .git (including commits made inside the box)
+GUEST_WITHGIT="$TMP/guest-withgit"
+mkdir -p "$GUEST_WITHGIT"
+cp -R "$DIFF_REPO/." "$GUEST_WITHGIT/"
+printf 'committed inside box\n' > "$GUEST_WITHGIT/src/box-committed.ts"
+printf 'hello\ncommitted edit\n' > "$GUEST_WITHGIT/README.md"
+git -C "$GUEST_WITHGIT" add src/box-committed.ts README.md
+git -C "$GUEST_WITHGIT" commit -q -m "commit inside box"
+printf 'uncommitted edit inside box\n' > "$GUEST_WITHGIT/src/box-wip.ts"
+rm -f "$GUEST_WITHGIT/removed.txt"
+
+DIFF_GIT_OUT="$(cd "$DIFF_REPO" && ZBX_ENGINE="$DIFF_STUB" ZBX_CONFIG_DIR="$DIFF_CFG" bash "$ZBX" diff --dest "$GUEST_WITHGIT")"
+assert_contains "$DIFF_GIT_OUT" "diff --git a/src/box-committed.ts b/src/box-committed.ts" "guest WITH .git diffs commits made inside box against host HEAD"
+assert_contains "$DIFF_GIT_OUT" "diff --git a/src/box-wip.ts b/src/box-wip.ts" "guest WITH .git diffs uncommitted edits inside box"
+assert_contains "$DIFF_GIT_OUT" "diff --git a/removed.txt b/removed.txt" "guest WITH .git diffs deletions"
+assert_not_contains "$DIFF_GIT_OUT" ".git/" "guest .git metadata never leaks into diff"
+if printf '%s\n' "$DIFF_GIT_OUT" | git -C "$DIFF_REPO" apply --check -; then
+  ok "git apply --check succeeds for guest dir WITH .git"
+else
+  fail "git apply --check failed for guest dir WITH .git"
+fi
+
+# Test 23: zbx diff --stat and --out atomic write + clean stdout
+STAT_OUT="$(cd "$DIFF_REPO" && ZBX_ENGINE="$DIFF_STUB" ZBX_CONFIG_DIR="$DIFF_CFG" bash "$ZBX" diff --dest "$GUEST_NOGIT" --stat)"
+assert_contains "$STAT_OUT" "README.md" "--stat includes modified file"
+assert_contains "$STAT_OUT" "src/added.ts" "--stat includes added file"
+assert_contains "$STAT_OUT" "removed.txt" "--stat includes deleted file"
+assert_contains "$STAT_OUT" "files changed" "--stat emits diffstat summary"
+assert_not_contains "$STAT_OUT" "diff --git" "--stat omits full unified hunks"
+
+PATCH_DIR="$TMP/patches"
+PATCH_FILE="$PATCH_DIR/changes.patch"
+OUT_STDOUT="$(cd "$DIFF_REPO" && ZBX_ENGINE="$DIFF_STUB" ZBX_CONFIG_DIR="$DIFF_CFG" bash "$ZBX" diff --dest "$GUEST_NOGIT" --out "$PATCH_FILE" 2>"$TMP/out.stderr")"
+OUT_STDERR="$(cat "$TMP/out.stderr")"
+if [[ -z "$OUT_STDOUT" ]]; then
+  ok "--out keeps stdout completely empty"
+else
+  fail "--out wrote unexpected data to stdout: $OUT_STDOUT"
+fi
+assert_contains "$OUT_STDERR" "zbx: wrote diff to $PATCH_FILE" "--out prints confirmation to stderr"
+if [[ -f "$PATCH_FILE" ]] && git -C "$DIFF_REPO" apply --check "$PATCH_FILE"; then
+  ok "--out writes valid patch accepted by git apply --check"
+else
+  fail "--out patch file missing or invalid"
+fi
+LEFTOVER_TMP="$(find "$PATCH_DIR" -name '*.zbx-tmp.*' 2>/dev/null || true)"
+if [[ -z "$LEFTOVER_TMP" ]]; then
+  ok "--out leaves no temporary files behind"
+else
+  fail "--out left temporary files behind: $LEFTOVER_TMP"
+fi
+
+# Test 24: zbx diff with identical guest workspace outputs empty diff cleanly
+GUEST_CLEAN="$TMP/guest-clean"
+mkdir -p "$GUEST_CLEAN"
+cp -R "$DIFF_REPO/." "$GUEST_CLEAN/"
+rm -rf "$GUEST_CLEAN/.git"
+CLEAN_OUT="$(cd "$DIFF_REPO" && ZBX_ENGINE="$DIFF_STUB" ZBX_CONFIG_DIR="$DIFF_CFG" bash "$ZBX" diff --dest "$GUEST_CLEAN")"
+if [[ -z "$CLEAN_OUT" ]]; then
+  ok "clean guest workspace produces empty diff"
+else
+  fail "clean guest workspace produced unexpected diff: $CLEAN_OUT"
+fi
+
+# Test 25: zbx diff works with Tart ~/work default guest path
+TART_DIFF_HOME="$TMP/tart-diff-home"
+mkdir -p "$TART_DIFF_HOME/work"
+cp -R "$DIFF_REPO/." "$TART_DIFF_HOME/work/"
+rm -rf "$TART_DIFF_HOME/work/.git"
+printf 'tart-vm-edit\n' > "$TART_DIFF_HOME/work/src/tart.ts"
+printf 'tart-t3-mutated\n' > "$TART_DIFF_HOME/work/.t3/state.db"
+cat > "$DIFF_CFG/repos/demo-vp.env" <<'EOF'
+PRESERVE=".t3"
+EOF
+touch "$TMP/tart-exists" "$TMP/tart-running"
+TART_DIFF_OUT="$(cd "$DIFF_REPO" && TART_LOG="$TMP/tart-diff.log" TART_EXISTS="$TMP/tart-exists" TART_RUNNING="$TMP/tart-running" TART_GUEST_HOME="$TART_DIFF_HOME" ZBX_ENGINE="$TART_STUB" ZBX_CONFIG_DIR="$DIFF_CFG" bash "$ZBX" diff --name demo-vp)"
+assert_contains "$TART_DIFF_OUT" "diff --git a/src/tart.ts b/src/tart.ts" "zbx diff works with Tart ~/work guest workspace"
+assert_not_contains "$TART_DIFF_OUT" ".t3/" "Tart zbx diff excludes profile PRESERVE path"
+if printf '%s\n' "$TART_DIFF_OUT" | git -C "$DIFF_REPO" apply --check -; then
+  ok "Tart zbx diff output passes git apply --check"
+else
+  fail "Tart zbx diff output failed git apply --check"
+fi
+
+# Test 26: unsafe --out paths are rejected cleanly
+SYMLINK_VICTIM="$TMP/victim.txt"
+printf 'keep-me\n' > "$SYMLINK_VICTIM"
+ln -sf "$SYMLINK_VICTIM" "$TMP/out-symlink.patch"
+ln -sf "$TMP/does-not-exist" "$TMP/out-dangling.patch"
+mkdir -p "$TMP/out-existing-dir"
+
+for bad_out in "../escape.patch" "a/../../b.patch" "-evil" "" 'bad\path.patch' "$TMP/out-existing-dir" "$TMP/out-symlink.patch" "$TMP/out-dangling.patch"; do
+  if (cd "$DIFF_REPO" && ZBX_ENGINE="$DIFF_STUB" ZBX_CONFIG_DIR="$DIFF_CFG" bash "$ZBX" diff --dest "$GUEST_NOGIT" --out "$bad_out" >/dev/null 2>&1); then
+    fail "unsafe --out path should fail: $bad_out"
+  else
+    ok "rejects unsafe --out path: ${bad_out:-<empty>}"
+  fi
+done
+if [[ "$(cat "$SYMLINK_VICTIM")" == "keep-me" ]]; then
+  ok "rejected symlink --out leaves target file untouched"
+else
+  fail "symlink --out target was modified!"
+fi
+
+# Test 27: malicious guest tar archives are rejected BEFORE extraction without writing outside temp dir
+EVIL_DIR="$TMP/evil-tars"
+mkdir -p "$EVIL_DIR"
+ABS_CANARY="$TMP/zbx-abs-escape-canary"
+REL_CANARY="$TMP/zbx-rel-escape-canary"
+rm -f "$ABS_CANARY" "$REL_CANARY"
+
+python3 - "$EVIL_DIR" "$ABS_CANARY" <<'PY'
+import io, os, sys, tarfile
+
+d, abs_canary = sys.argv[1], sys.argv[2]
+
+def build_tar(fname, entries):
+    tf = tarfile.open(os.path.join(d, fname), "w")
+    for e in entries:
+        info = tarfile.TarInfo(e["name"])
+        info.type = e.get("type", tarfile.REGTYPE)
+        if "link" in e:
+            info.linkname = e["link"]
+        if "uname" in e:
+            info.uname = e["uname"]
+        data = e.get("data", b"")
+        if info.type == tarfile.REGTYPE:
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        else:
+            tf.addfile(info)
+    tf.close()
+
+build_tar("dotdot.tar", [{"name": "../zbx-rel-escape-canary", "data": b"pwn"}])
+build_tar("mid-dotdot.tar", [{"name": "a/../../zbx-rel-escape-canary", "data": b"pwn"}])
+build_tar("abs.tar", [{"name": abs_canary, "data": b"pwn"}])
+build_tar("sym-esc.tar", [{"name": "a/link", "type": tarfile.SYMTYPE, "link": "../../etc/passwd"}])
+build_tar("sym-abs.tar", [{"name": "link", "type": tarfile.SYMTYPE, "link": "/etc/passwd", "uname": "link -> ok"}])
+build_tar("sym-chain.tar", [
+    {"name": "d1/s", "type": tarfile.SYMTYPE, "link": ".."},
+    {"name": "d1/s/pwn", "data": b"pwn"},
+])
+build_tar("hl-dotdot.tar", [{"name": "hl", "type": tarfile.LNKTYPE, "link": "../secret"}])
+build_tar("hl-abs.tar", [{"name": "hl", "type": tarfile.LNKTYPE, "link": "/etc/passwd"}])
+build_tar("fifo.tar", [{"name": "p", "type": tarfile.FIFOTYPE}])
+build_tar("chrdev.tar", [{"name": "c", "type": tarfile.CHRTYPE}])
+build_tar("git-inject.tar", [{"name": ".git/config", "data": b"[core]\n\tfsmonitor = evil\n"}])
+PY
+
+for evil_tar in dotdot mid-dotdot abs sym-esc sym-abs sym-chain hl-dotdot hl-abs fifo chrdev git-inject; do
+  if EVIL_ERR="$(cd "$DIFF_REPO" && DIFF_EVIL_TAR="$EVIL_DIR/${evil_tar}.tar" ZBX_ENGINE="$DIFF_STUB" ZBX_CONFIG_DIR="$DIFF_CFG" bash "$ZBX" diff --dest "$GUEST_NOGIT" 2>&1)"; then
+    fail "malicious tar should be rejected: $evil_tar"
+  else
+    assert_contains "$EVIL_ERR" "unsafe guest tar archive" "rejects malicious guest tar: $evil_tar"
+  fi
+done
+if [[ ! -e "$ABS_CANARY" && ! -e "$REL_CANARY" ]]; then
+  ok "malicious guest tars never write outside temp dir"
+else
+  fail "malicious guest tar wrote canary file outside temp dir!"
+fi
+
+# Test 28: zbx diff never executes host repo diff.external or core.fsmonitor
+PWN_MARKER="$TMP/host-git-pwned"
+rm -f "$PWN_MARKER"
+git -C "$DIFF_REPO" config diff.external "touch $PWN_MARKER; true"
+git -C "$DIFF_REPO" config core.fsmonitor "touch $PWN_MARKER"
+(cd "$DIFF_REPO" && ZBX_ENGINE="$DIFF_STUB" ZBX_CONFIG_DIR="$DIFF_CFG" bash "$ZBX" diff --dest "$GUEST_NOGIT" >/dev/null)
+git -C "$DIFF_REPO" config --unset diff.external
+git -C "$DIFF_REPO" config --unset core.fsmonitor
+if [[ ! -e "$PWN_MARKER" ]]; then
+  ok "zbx diff never executes host repo diff.external or core.fsmonitor"
+else
+  fail "zbx diff executed host repo git config command!"
+fi
+
+# Test 29: zbx diff --dry-run does not touch engine or write --out
+: > "$TMP/diff-dry.log"
+DRY_OUT_FILE="$TMP/dry-should-not-exist.patch"
+rm -f "$DRY_OUT_FILE"
+DRY_DIFF_OUT="$(cd "$DIFF_REPO" && DIFF_STUB_LOG="$TMP/diff-dry.log" ZBX_ENGINE="$DIFF_STUB" ZBX_CONFIG_DIR="$DIFF_CFG" bash "$ZBX" diff --stat --out "$DRY_OUT_FILE" --dry-run)"
+assert_contains "$DRY_DIFF_OUT" "archive --format=tar HEAD" "diff --dry-run prints host git archive command"
+assert_contains "$DRY_DIFF_OUT" "exec zbx-diff-repo sh -c" "diff --dry-run prints guest tar exec command"
+assert_contains "$DRY_DIFF_OUT" "--stat --no-ext-diff --no-textconv --no-color" "diff --dry-run prints isolated git diff command"
+assert_contains "$DRY_DIFF_OUT" "$DRY_OUT_FILE" "diff --dry-run prints planned --out destination"
+if [[ ! -s "$TMP/diff-dry.log" && ! -e "$DRY_OUT_FILE" ]]; then
+  ok "diff --dry-run does not invoke engine or write --out"
+else
+  fail "diff --dry-run invoked engine or created --out file"
 fi
 
 printf '\nPassed: %d, Failed: %d\n' "$PASS" "$FAIL"
