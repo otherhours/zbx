@@ -34,19 +34,21 @@ NOTIFY=0
 if [[ "${ZBX_NOTIFY:-}" == "1" || "${ZBX_NOTIFY:-}" == "true" ]]; then
   NOTIFY=1
 fi
+RECREATE=0
+SPEC_EGRESS_CANONICAL="${SPEC_EGRESS_CANONICAL:-}"
 
 usage() {
   cat <<'EOF'
 zbx — zero-mount box (Podman, Docker, or Tart)
 
 Usage:
-  zbx dev     [--dirty] [--force-install] [--name <n>] [--notify] [--dry-run] [-- <args...>]
-  zbx test    [--dirty] [--force-install] [--name <n>] [--notify] [--dry-run] [-- <args...>]
-  zbx check   [--dirty] [--force-install] [--name <n>] [--notify] [--dry-run] [-- <args...>]
-  zbx build   [--dirty] [--force-install] [--name <n>] [--notify] [--dry-run] [-- <args...>]
-  zbx install [--dirty] [--force]         [--name <n>] [--notify] [--dry-run]
+  zbx dev     [--dirty] [--force-install] [--recreate] [--name <n>] [--notify] [--dry-run] [-- <args...>]
+  zbx test    [--dirty] [--force-install] [--recreate] [--name <n>] [--notify] [--dry-run] [-- <args...>]
+  zbx check   [--dirty] [--force-install] [--recreate] [--name <n>] [--notify] [--dry-run] [-- <args...>]
+  zbx build   [--dirty] [--force-install] [--recreate] [--name <n>] [--notify] [--dry-run] [-- <args...>]
+  zbx install [--dirty] [--force]         [--recreate] [--name <n>] [--notify] [--dry-run]
   zbx up      [--name <n>] [--image <img>] [-p local[:remote]]... [--network bridge|none]
-              [--memory 4g] [--cpus 4] [--ro] [--notify] [--dry-run]
+              [--memory 4g] [--cpus 4] [--ro] [--recreate] [--notify] [--dry-run]
   zbx sync    [--name <n>] [--repo <path>] [--dest /work] [--include-dist] [--dirty]
               [--keep-deps] [--preserve <relpath>]... [--dry-run]
   zbx pull    [--name <n>] [--dir <guest-dir>] [--dry-run] <remote-path> [local-path]
@@ -69,6 +71,7 @@ Supported profile keys:
 Environment:
   ZBX_ENGINE      podman, docker, tart, or path to binary (auto-detects podman then docker)
   ZBX_CONFIG_DIR  config directory (default: ~/.config/zbx)
+  ZBX_CACHE_DIR   cache directory (default: ~/.cache/zbx)
   ZBX_MEMORY      default memory limit (default: 4g)
   ZBX_CPUS        default cpu limit (default: 4)
   ZBX_TART_BOOT_TIMEOUT  seconds to wait for Tart guest agent on boot (default: 120)
@@ -751,7 +754,7 @@ tart_wait_ready() {
 tart_start_vm() {
   local name="$1"
   local cn="$2"
-  local log_dir="$HOME/.cache/zbx/logs"
+  local log_dir="${ZBX_CACHE_DIR:-$HOME/.cache/zbx}/logs"
   local log_file="${log_dir}/${cn}.log"
   if (( DRY_RUN )); then
     print_cmd "$(dry_engine_label)" run --no-graphics --no-audio --no-usb-accessories --no-clipboard "$cn"
@@ -767,6 +770,103 @@ tart_start_vm() {
     "$cn" </dev/null >"$log_file" 2>&1 &
   local vm_pid=$!
   tart_wait_ready "$name" "$cn" "$log_file" "$vm_pid"
+}
+
+tart_spec_file() {
+  local cn="$1"
+  printf '%s/tart-spec/%s.spec\n' "${ZBX_CACHE_DIR:-$HOME/.cache/zbx}" "$cn"
+}
+
+write_tart_spec() {
+  local cn="$1"
+  local spec_hash="$2"
+  local image="$3"
+  local memory="$4"
+  local cpus="$5"
+  local spec_file spec_dir tmp_file
+  spec_file="$(tart_spec_file "$cn")"
+  spec_dir="$(dirname "$spec_file")"
+  mkdir -p "$spec_dir"
+  tmp_file="${spec_file}.tmp.$$"
+  {
+    printf 'SPEC_HASH=%s\n' "$spec_hash"
+    printf 'IMAGE=%s\n' "$image"
+    printf 'MEMORY=%s\n' "$memory"
+    printf 'CPUS=%s\n' "$cpus"
+  } > "$tmp_file"
+  mv "$tmp_file" "$spec_file"
+}
+
+remove_tart_spec() {
+  local cn="$1"
+  local spec_file
+  spec_file="$(tart_spec_file "$cn")"
+  rm -f "$spec_file"
+}
+
+check_tart_spec_drift() {
+  local name="$1"
+  local cn="$2"
+  local want_image="$3"
+  local want_memory="$4"
+  local want_cpus="$5"
+
+  local spec_file
+  spec_file="$(tart_spec_file "$cn")"
+  if [[ ! -f "$spec_file" ]]; then
+    warn "box '$name' ($cn) is missing spec metadata ($spec_file); settings may have drifted (re-run with --recreate or run: zbx down --name $name)"
+    return 0
+  fi
+
+  local have_hash="" have_image="" have_memory="" have_cpus=""
+  local has_image=0 has_memory=0 has_cpus=0
+  local raw key val
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    [[ "$raw" == *=* ]] || continue
+    key="${raw%%=*}"
+    val="${raw#*=}"
+    case "$key" in
+      SPEC_HASH) have_hash="$val" ;;
+      IMAGE)     has_image=1; have_image="$val" ;;
+      MEMORY)    has_memory=1; have_memory="$val" ;;
+      CPUS)      has_cpus=1; have_cpus="$val" ;;
+    esac
+  done < "$spec_file"
+
+  if [[ -z "$have_hash" ]]; then
+    warn "box '$name' ($cn) is missing spec metadata (SPEC_HASH missing in $spec_file); settings may have drifted (re-run with --recreate or run: zbx down --name $name)"
+    return 0
+  fi
+
+  local effective_image="$want_image"
+  if [[ -z "$effective_image" ]]; then
+    effective_image="$have_image"
+  fi
+
+  local want_hash
+  want_hash="$(compute_spec_hash "$effective_image" "$want_memory" "$want_cpus" "bridge" "0" "" "")"
+  if [[ "$have_hash" == "$want_hash" ]]; then
+    return 0
+  fi
+
+  local -a DRIFT_DIFFS=()
+  if [[ -n "$want_image" ]] && (( has_image )); then
+    append_drift_diff "image" "$have_image" "$want_image"
+  fi
+  if (( has_memory )); then
+    append_drift_diff "memory" "$have_memory" "$want_memory"
+  fi
+  if (( has_cpus )); then
+    append_drift_diff "cpus" "$have_cpus" "$want_cpus"
+  fi
+
+  if (( ${#DRIFT_DIFFS[@]} > 0 )); then
+    local diffs_str
+    diffs_str="$(join_comma_space "${DRIFT_DIFFS[@]}")"
+    warn "box '$name' ($cn) config drifted: ${diffs_str} (re-run with --recreate or run: zbx down --name $name)"
+  else
+    warn "box '$name' ($cn) config drifted: spec hash changed (${have_hash:0:12} -> ${want_hash:0:12}) (re-run with --recreate or run: zbx down --name $name)"
+  fi
 }
 
 do_up_tart() {
@@ -790,26 +890,41 @@ do_up_tart() {
   cpus_int="$(cpus_to_int "$cpus")"
   cn="$(cname "$name")"
 
-  if container_exists "$name"; then
+  if (( RECREATE )); then
+    if [[ -z "$image" || "$image" == localhost/dev-* ]]; then
+      die "tart engine requires an explicit macOS VM IMAGE in your profile (or --image <vm-or-oci-image>)"
+    fi
+    validate_image "$image"
+    destroy_box "$name" 1
+  elif container_exists "$name"; then
+    if (( ! DRY_RUN )); then
+      check_tart_spec_drift "$name" "$cn" "$image" "$memory" "$cpus_int"
+    fi
     if ! container_running "$name"; then
       echo "zbx: starting existing Tart VM: $cn"
       tart_start_vm "$name" "$cn"
     fi
     echo "zbx: ready (existing): $name ($cn, engine=tart)"
     return 0
+  else
+    if [[ -z "$image" || "$image" == localhost/dev-* ]]; then
+      die "tart engine requires an explicit macOS VM IMAGE in your profile (or --image <vm-or-oci-image>)"
+    fi
+    validate_image "$image"
   fi
 
-  if [[ -z "$image" || "$image" == localhost/dev-* ]]; then
-    die "tart engine requires an explicit macOS VM IMAGE in your profile (or --image <vm-or-oci-image>)"
-  fi
+  local want_hash
+  want_hash="$(compute_spec_hash "$image" "$memory" "$cpus_int" "bridge" "0" "" "")"
 
-  validate_image "$image"
   run_engine clone "$image" "$cn"
   if ! run_engine set "$cn" --cpu "$cpus_int" --memory "$mem_mb"; then
     if (( ! DRY_RUN )) && container_exists "$name"; then
       "$ENGINE_BIN" delete "$cn" >/dev/null 2>&1 || true
     fi
     exit 1
+  fi
+  if (( ! DRY_RUN )); then
+    write_tart_spec "$cn" "$want_hash" "$image" "$memory" "$cpus_int"
   fi
   echo "zbx: starting Tart VM: $cn (zero host mounts)"
   tart_start_vm "$name" "$cn"
@@ -876,6 +991,211 @@ append_port_flag() {
   LOCAL_PORTS+=("$lport")
 }
 
+canonicalize_ports() {
+  (( $# > 0 )) || return 0
+  local -a norm=()
+  local spec lport rport
+  for spec in "$@"; do
+    [[ -n "$spec" ]] || continue
+    if [[ "$spec" == *:* ]]; then
+      lport="${spec%%:*}"
+      rport="${spec#*:}"
+    else
+      lport="$spec"
+      rport="$spec"
+    fi
+    validate_port "$lport"
+    validate_port "$rport"
+    norm+=("${lport}:${rport}")
+  done
+  (( ${#norm[@]} > 0 )) || return 0
+  local sorted line out=""
+  sorted="$(printf '%s\n' "${norm[@]}" | LC_ALL=C sort -u)"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    if [[ -n "$out" ]]; then
+      out+=",${line}"
+    else
+      out="$line"
+    fi
+  done <<< "$sorted"
+  printf '%s' "$out"
+}
+
+compute_spec_hash() {
+  local image="$1"
+  local memory="$2"
+  local cpus="$3"
+  local network="$4"
+  local readonly_fs="$5"
+  local ports_canon="$6"
+  local egress_canon="${7-${SPEC_EGRESS_CANONICAL:-}}"
+  local ro_val="0"
+  if [[ "$readonly_fs" == "1" || "$readonly_fs" == "true" ]]; then
+    ro_val="1"
+  fi
+  printf 'v1\nimage=%s\nmemory=%s\ncpus=%s\nnetwork=%s\nreadonly=%s\nports=%s\negress=%s\n' \
+    "$image" "$memory" "$cpus" "$network" "$ro_val" "$ports_canon" "$egress_canon" \
+    | sha256_stdin
+}
+
+format_spec_val() {
+  local v="${1:-}"
+  if [[ -n "$v" ]]; then
+    printf '%s' "$v"
+  else
+    printf 'none'
+  fi
+}
+
+append_drift_diff() {
+  local field="$1"
+  local old_val="$2"
+  local new_val="$3"
+  if [[ "$old_val" != "$new_val" ]]; then
+    local old_disp new_disp
+    old_disp="$(format_spec_val "$old_val")"
+    new_disp="$(format_spec_val "$new_val")"
+    DRIFT_DIFFS+=("${field} (${old_disp} -> ${new_disp})")
+  fi
+}
+
+join_comma_space() {
+  local out="" item
+  for item in "$@"; do
+    if [[ -n "$out" ]]; then
+      out+=", ${item}"
+    else
+      out="$item"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+check_container_spec_drift() {
+  local name="$1"
+  local cn="$2"
+  local want_hash="$3"
+  local want_image="$4"
+  local want_memory="$5"
+  local want_cpus="$6"
+  local want_network="$7"
+  local want_readonly="$8"
+  local want_ports="$9"
+  local want_egress="${10}"
+
+  local raw_labels
+  raw_labels="$("$ENGINE_BIN" inspect --format '{{if .Config}}{{range $k, $v := .Config.Labels}}{{$k}}={{$v}}{{"\n"}}{{end}}{{end}}' "$cn" 2>/dev/null || true)"
+
+  local have_hash=""
+  local have_image="" have_memory="" have_cpus="" have_network="" have_readonly="" have_ports="" have_egress=""
+  local has_image=0 has_memory=0 has_cpus=0 has_network=0 has_readonly=0 has_ports=0 has_egress=0
+  local line key val
+  while IFS= read -r line; do
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    [[ "$val" == "<no value>" ]] && val=""
+    case "$key" in
+      zbx.spec-hash)     have_hash="$val" ;;
+      zbx.spec.image)    has_image=1; have_image="$val" ;;
+      zbx.spec.memory)   has_memory=1; have_memory="$val" ;;
+      zbx.spec.cpus)     has_cpus=1; have_cpus="$val" ;;
+      zbx.spec.network)  has_network=1; have_network="$val" ;;
+      zbx.spec.readonly) has_readonly=1; have_readonly="$val" ;;
+      zbx.spec.ports)    has_ports=1; have_ports="$val" ;;
+      zbx.spec.egress)   has_egress=1; have_egress="$val" ;;
+    esac
+  done <<< "$raw_labels"
+
+  if [[ -z "$have_hash" ]]; then
+    warn "box '$name' ($cn) is missing spec metadata (zbx.spec-hash); settings may have drifted (re-run with --recreate or run: zbx down --name $name)"
+    return 0
+  fi
+
+  if [[ "$have_hash" == "$want_hash" ]]; then
+    return 0
+  fi
+
+  local has_core_labels=0
+  if (( has_image && has_memory && has_cpus && has_network && has_readonly )); then
+    has_core_labels=1
+  fi
+
+  local -a DRIFT_DIFFS=()
+  if (( has_image )); then
+    append_drift_diff "image" "$have_image" "$want_image"
+  fi
+  if (( has_memory )); then
+    append_drift_diff "memory" "$have_memory" "$want_memory"
+  fi
+  if (( has_cpus )); then
+    append_drift_diff "cpus" "$have_cpus" "$want_cpus"
+  fi
+  if (( has_network )); then
+    append_drift_diff "network" "$have_network" "$want_network"
+  fi
+  if (( has_readonly )); then
+    append_drift_diff "readonly" "$have_readonly" "$want_readonly"
+  fi
+  if (( has_ports || has_core_labels )); then
+    append_drift_diff "ports" "$have_ports" "$want_ports"
+  fi
+  if (( has_egress || has_core_labels )); then
+    append_drift_diff "egress" "$have_egress" "$want_egress"
+  fi
+
+  if (( ${#DRIFT_DIFFS[@]} > 0 )); then
+    local diffs_str
+    diffs_str="$(join_comma_space "${DRIFT_DIFFS[@]}")"
+    warn "box '$name' ($cn) config drifted: ${diffs_str} (re-run with --recreate or run: zbx down --name $name)"
+  else
+    warn "box '$name' ($cn) config drifted: spec hash changed (${have_hash:0:12} -> ${want_hash:0:12}) (re-run with --recreate or run: zbx down --name $name)"
+  fi
+}
+
+destroy_box() {
+  local name="$1"
+  local quiet_missing="${2:-0}"
+  local cn
+  cn="$(cname "$name")"
+
+  if [[ "$(peek_engine_kind)" == "tart" ]]; then
+    if (( DRY_RUN )); then
+      run_engine stop "$cn"
+      run_engine delete "$cn"
+      return 0
+    fi
+    init_engine
+    if container_exists "$name"; then
+      if container_running "$name"; then
+        "$ENGINE_BIN" stop "$cn" >/dev/null 2>&1 || true
+      fi
+      run_engine_quiet delete "$cn"
+      remove_tart_spec "$cn"
+      echo "zbx: destroyed: $name ($cn)"
+    else
+      remove_tart_spec "$cn"
+      if (( ! quiet_missing )); then
+        echo "zbx: not found: $name"
+      fi
+    fi
+    return 0
+  fi
+
+  if (( DRY_RUN )); then
+    run_engine rm -f "$cn"
+    return 0
+  fi
+  init_engine
+  if container_exists "$name"; then
+    run_engine_quiet rm -f "$cn"
+    echo "zbx: destroyed: $name"
+  elif (( ! quiet_missing )); then
+    echo "zbx: not found: $name"
+  fi
+}
+
 find_port_owner_container() {
   local lport="$1"
   local skip_cn="$2"
@@ -883,6 +1203,16 @@ find_port_owner_container() {
     | awk -F'\t' -v skip="$skip_cn" -v pat="(^|[[:space:],])[^[:space:],]*:${lport}->" '
         $1 != "" && $1 != skip && $2 ~ pat { print $1; exit }
       ' || true
+}
+
+container_owns_port() {
+  local cn="$1"
+  local lport="$2"
+  "$ENGINE_BIN" ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null \
+    | awk -F'\t' -v target="$cn" -v pat="(^|[[:space:],])[^[:space:],]*:${lport}->" '
+        $1 == target && $2 ~ pat { found=1; exit }
+        END { exit !found }
+      '
 }
 
 find_port_owner_process() {
@@ -909,9 +1239,11 @@ check_port_conflicts() {
     if [[ -n "$owner" ]]; then
       die "port $lport is already used by running container '$owner' (stop it with: $eng_label stop $owner, or change PORTS in $pfile and run: zbx down --name $name)"
     fi
-    proc_owner="$(find_port_owner_process "$lport")"
-    if [[ -n "$proc_owner" ]]; then
-      die "port $lport is already in use on the host by $proc_owner (stop that process, or change PORTS in $pfile and run: zbx down --name $name)"
+    if ! container_owns_port "$cn" "$lport"; then
+      proc_owner="$(find_port_owner_process "$lport")"
+      if [[ -n "$proc_owner" ]]; then
+        die "port $lport is already in use on the host by $proc_owner (stop that process, or change PORTS in $pfile and run: zbx down --name $name)"
+      fi
     fi
   done
 }
@@ -945,6 +1277,13 @@ do_up() {
     [[ -n "$spec" ]] && append_port_flag "$spec"
   done
 
+  local ports_canon ro_val egress_canon want_hash
+  ports_canon="$(canonicalize_ports "$@")"
+  ro_val="0"
+  (( readonly_fs )) && ro_val="1"
+  egress_canon="${SPEC_EGRESS_CANONICAL:-}"
+  want_hash="$(compute_spec_hash "$image" "$memory" "$cpus" "$network" "$ro_val" "$ports_canon" "$egress_canon")"
+
   ensure_machine
   if (( ! DRY_RUN )); then
     init_engine
@@ -955,19 +1294,27 @@ do_up() {
 
   local cn
   cn="$(cname "$name")"
-  if container_exists "$name"; then
+  if (( RECREATE )); then
+    if (( ! DRY_RUN )); then
+      check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+    fi
+    destroy_box "$name" 1
+  elif container_exists "$name"; then
     if ! container_running "$name"; then
       if (( ! DRY_RUN )); then
         check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+        check_container_spec_drift "$name" "$cn" "$want_hash" "$image" "$memory" "$cpus" "$network" "$ro_val" "$ports_canon" "$egress_canon"
       fi
       run_engine_quiet start "$cn"
+    elif (( ! DRY_RUN )); then
+      check_container_spec_drift "$name" "$cn" "$want_hash" "$image" "$memory" "$cpus" "$network" "$ro_val" "$ports_canon" "$egress_canon"
     fi
     echo "zbx: ready (existing): $name ($cn)"
     return 0
-  fi
-
-  if (( ! DRY_RUN )); then
-    check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+  else
+    if (( ! DRY_RUN )); then
+      check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+    fi
   fi
 
   local -a extra_flags=()
@@ -995,6 +1342,14 @@ do_up() {
     --pids-limit=512 \
     --label "zbx=true" \
     --label "zbx.name=$name" \
+    --label "zbx.spec-hash=$want_hash" \
+    --label "zbx.spec.image=$image" \
+    --label "zbx.spec.memory=$memory" \
+    --label "zbx.spec.cpus=$cpus" \
+    --label "zbx.spec.network=$network" \
+    --label "zbx.spec.readonly=$ro_val" \
+    --label "zbx.spec.ports=$ports_canon" \
+    --label "zbx.spec.egress=$egress_canon" \
     ${extra_flags[@]+"${extra_flags[@]}"} \
     ${PORT_FLAGS[@]+"${PORT_FLAGS[@]}"} \
     "$image" \
@@ -1298,6 +1653,7 @@ cmd_lifecycle() {
     case "$1" in
       --dirty) dirty=1; shift ;;
       --force-install|--force) force_install=1; shift ;;
+      --recreate) RECREATE=1; shift ;;
       --name) name="${2:-}"; explicit_name=1; shift 2 ;;
       --notify) NOTIFY=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
@@ -1412,6 +1768,7 @@ cmd_up() {
       --cpus) cpus="${2:-}"; shift 2 ;;
       --ro|--read-only) readonly_fs=1; shift ;;
       -p|--port) ports+=("${2:-}"); shift 2 ;;
+      --recreate) RECREATE=1; shift ;;
       --notify) NOTIFY=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -1744,35 +2101,7 @@ cmd_down() {
   load_profile_for_box "$name" "$root" "$explicit_name"
 
   ensure_machine
-  local cn
-  cn="$(cname "$name")"
-  if [[ "$(peek_engine_kind)" == "tart" ]]; then
-    if (( DRY_RUN )); then
-      run_engine stop "$cn"
-      run_engine delete "$cn"
-      return 0
-    fi
-    if container_exists "$name"; then
-      if container_running "$name"; then
-        "$ENGINE_BIN" stop "$cn" >/dev/null 2>&1 || true
-      fi
-      run_engine_quiet delete "$cn"
-      echo "zbx: destroyed: $name ($cn)"
-    else
-      echo "zbx: not found: $name"
-    fi
-    return 0
-  fi
-  if (( DRY_RUN )); then
-    run_engine rm -f "$cn"
-    return 0
-  fi
-  if container_exists "$name"; then
-    run_engine_quiet rm -f "$cn"
-    echo "zbx: destroyed: $name"
-  else
-    echo "zbx: not found: $name"
-  fi
+  destroy_box "$name"
 }
 
 build_one_image() {
