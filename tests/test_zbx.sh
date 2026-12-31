@@ -522,5 +522,368 @@ else
   fail "failed to generate ~/work clean script"
 fi
 
+# Test 21: Worktree gets its own box name while falling back to main repo profile (notice on stderr only)
+WT_DIR="$TMP/demo-vp-wt"
+git -C "$REPO" worktree add -q -b feat-wt "$WT_DIR"
+WT_CFG="$TMP/wtcfg"
+mkdir -p "$WT_CFG/repos"
+cat > "$WT_CFG/repos/demo-vp.env" <<'EOF'
+IMAGE="localhost/dev-vp:latest"
+MEMORY="6g"
+PORTS="5733 13773"
+PRESERVE=".t3"
+DEST="/work-main"
+DEV_CMD="WT_MAIN_PROFILE=1 vp run dev"
+EOF
+
+(cd "$WT_DIR" && ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$WT_CFG" bash "$ZBX" dev --dry-run >"$TMP/wt.out" 2>"$TMP/wt.err")
+WT_OUT="$(cat "$TMP/wt.out")"
+WT_ERR="$(cat "$TMP/wt.err")"
+assert_contains "$WT_OUT" "--name zbx-demo-vp-wt" "worktree gets its own container name"
+assert_contains "$WT_OUT" "--hostname demo-vp-wt" "worktree gets its own hostname"
+assert_contains "$WT_OUT" "--memory 6g" "worktree falls back to main repo MEMORY"
+assert_contains "$WT_OUT" "127.0.0.1:5733:5733" "worktree falls back to main repo PORTS (5733)"
+assert_contains "$WT_OUT" "127.0.0.1:13773:13773" "worktree falls back to main repo PORTS (13773)"
+assert_contains "$WT_OUT" "/work-main/.t3" "worktree falls back to main repo DEST and PRESERVE"
+assert_contains "$WT_OUT" "WT_MAIN_PROFILE=1 vp run dev" "worktree falls back to main repo DEV_CMD"
+assert_contains "$WT_ERR" "zbx: using main repo profile 'demo-vp' for worktree box 'demo-vp-wt'" "worktree fallback notice is written to stderr"
+assert_not_contains "$WT_OUT" "using main repo profile" "worktree fallback notice does not pollute stdout"
+
+# Verify other repo-box commands also honor worktree fallback (exec, sync, pull, shell, down)
+(cd "$WT_DIR" && ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$WT_CFG" bash "$ZBX" exec --dry-run true >"$TMP/wt-exec.out" 2>"$TMP/wt-exec.err")
+assert_contains "$(cat "$TMP/wt-exec.out")" "-w /work-main zbx-demo-vp-wt" "zbx exec uses worktree box name and main repo DEST"
+assert_contains "$(cat "$TMP/wt-exec.err")" "zbx: using main repo profile 'demo-vp' for worktree box 'demo-vp-wt'" "zbx exec writes fallback notice to stderr"
+
+(cd "$WT_DIR" && ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$WT_CFG" bash "$ZBX" shell --dry-run >"$TMP/wt-shell.out" 2>"$TMP/wt-shell.err")
+assert_contains "$(cat "$TMP/wt-shell.out")" "-w /work-main zbx-demo-vp-wt" "zbx shell uses worktree box name and main repo DEST"
+
+(cd "$WT_DIR" && ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$WT_CFG" bash "$ZBX" pull --dry-run release/app.dmg "$TMP/out.dmg" >"$TMP/wt-pull.out" 2>"$TMP/wt-pull.err")
+assert_contains "$(cat "$TMP/wt-pull.out")" "/work-main/release/app.dmg" "zbx pull uses main repo DEST in worktree"
+
+(cd "$TMP" && ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$WT_CFG" bash "$ZBX" sync --repo "$WT_DIR" --keep-deps --dry-run >"$TMP/wt-sync.out" 2>"$TMP/wt-sync.err")
+assert_contains "$(cat "$TMP/wt-sync.out")" "/work-main/.t3" "zbx sync --repo uses main repo DEST and PRESERVE for worktree"
+assert_contains "$(cat "$TMP/wt-sync.out")" "zbx-demo-vp-wt" "zbx sync --repo targets worktree box name"
+assert_contains "$(cat "$TMP/wt-sync.err")" "zbx: using main repo profile 'demo-vp' for worktree box 'demo-vp-wt'" "zbx sync writes fallback notice to stderr"
+assert_not_contains "$(cat "$TMP/wt-sync.out")" "using main repo profile" "zbx sync keeps stdout clean"
+
+(cd "$WT_DIR" && ZBX_CONFIG_DIR="$TART_CFG" bash "$ZBX" down --dry-run >"$TMP/wt-down.out" 2>"$TMP/wt-down.err")
+assert_contains "$(cat "$TMP/wt-down.out")" "+ tart stop zbx-demo-vp-wt" "zbx down uses main repo ENGINE=tart for worktree box"
+assert_contains "$(cat "$TMP/wt-down.out")" "+ tart delete zbx-demo-vp-wt" "zbx down deletes worktree Tart VM"
+
+# Verify PROF_SOURCE_FILE and PROF_LOADED_NAME tracking
+PROF_META="$(bash -c "
+  ZBX_CONFIG_DIR='$WT_CFG'
+  source '$TMP/zbx-lib.sh'
+  load_profile_for_box 'demo-vp-wt' '$WT_DIR' 0 2>/dev/null
+  printf '%s|%s\n' \"\$PROF_LOADED_NAME\" \"\$PROF_SOURCE_FILE\"
+")"
+if [[ "$PROF_META" == "demo-vp|${WT_CFG}/repos/demo-vp.env" ]]; then
+  ok "PROF_LOADED_NAME and PROF_SOURCE_FILE track fallback profile"
+else
+  fail "PROF_LOADED_NAME/PROF_SOURCE_FILE mismatch: $PROF_META"
+fi
+
+# Test 22: Worktree-specific profile takes precedence over main repo profile
+cat > "$WT_CFG/repos/demo-vp-wt.env" <<'EOF'
+IMAGE="localhost/dev-vp:latest"
+MEMORY="2g"
+PORTS="9999"
+DEV_CMD="WT_OWN_PROFILE=1 vp run dev"
+EOF
+
+(cd "$WT_DIR" && ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$WT_CFG" bash "$ZBX" dev --dry-run >"$TMP/wt-own.out" 2>"$TMP/wt-own.err")
+WT_OWN_OUT="$(cat "$TMP/wt-own.out")"
+WT_OWN_ERR="$(cat "$TMP/wt-own.err")"
+assert_contains "$WT_OWN_OUT" "--name zbx-demo-vp-wt" "worktree-specific profile keeps worktree box name"
+assert_contains "$WT_OWN_OUT" "--memory 2g" "worktree-specific profile overrides main repo MEMORY"
+assert_contains "$WT_OWN_OUT" "127.0.0.1:9999:9999" "worktree-specific profile overrides main repo PORTS"
+assert_contains "$WT_OWN_OUT" "WT_OWN_PROFILE=1 vp run dev" "worktree-specific profile overrides main repo DEV_CMD"
+assert_not_contains "$WT_OWN_OUT" "--memory 6g" "worktree-specific profile does not leak main repo MEMORY"
+assert_not_contains "$WT_OWN_ERR" "using main repo profile" "worktree-specific profile emits no fallback notice"
+
+# Test 23: Explicit --name <custom> does NOT fall back to main repo profile
+rm -f "$WT_CFG/repos/demo-vp-wt.env"
+(cd "$WT_DIR" && ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$WT_CFG" bash "$ZBX" dev --name custom-box --dry-run >"$TMP/wt-exp.out" 2>"$TMP/wt-exp.err")
+WT_EXP_OUT="$(cat "$TMP/wt-exp.out")"
+WT_EXP_ERR="$(cat "$TMP/wt-exp.err")"
+assert_contains "$WT_EXP_OUT" "--name zbx-custom-box" "explicit --name uses custom box name"
+assert_contains "$WT_EXP_OUT" "--memory 4g" "explicit --name keeps default memory when custom profile is absent"
+assert_not_contains "$WT_EXP_OUT" "--memory 6g" "explicit --name does not fall back to main repo MEMORY"
+assert_not_contains "$WT_EXP_OUT" "127.0.0.1:5733:5733" "explicit --name does not fall back to main repo PORTS"
+assert_not_contains "$WT_EXP_OUT" "WT_MAIN_PROFILE=1" "explicit --name does not fall back to main repo DEV_CMD"
+assert_not_contains "$WT_EXP_ERR" "using main repo profile" "explicit --name emits no fallback notice"
+
+# Test 24: Bare repo worktree strips .git suffix; invalid/non-git dirs return non-zero without aborting
+BARE_REPO="$TMP/bare-app.git"
+BARE_WT="$TMP/bare-app-wt"
+git clone --bare -q "$REPO" "$BARE_REPO"
+git -C "$BARE_REPO" worktree add -q -b bare-wt "$BARE_WT"
+BARE_CFG="$TMP/barecfg"
+mkdir -p "$BARE_CFG/repos"
+cat > "$BARE_CFG/repos/bare-app.env" <<'EOF'
+MEMORY="5g"
+EOF
+
+(cd "$BARE_WT" && ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$BARE_CFG" bash "$ZBX" up --dry-run >"$TMP/bare.out" 2>"$TMP/bare.err")
+assert_contains "$(cat "$TMP/bare.out")" "--name zbx-bare-app-wt" "bare repo worktree gets unique box name"
+assert_contains "$(cat "$TMP/bare.out")" "--memory 5g" "bare repo worktree resolves bare-app.git to bare-app profile"
+assert_contains "$(cat "$TMP/bare.err")" "zbx: using main repo profile 'bare-app' for worktree box 'bare-app-wt'" "bare repo worktree writes fallback notice to stderr"
+assert_not_contains "$(cat "$TMP/bare.out")" "using main repo profile" "bare repo worktree keeps stdout clean"
+
+NONGIT_DIR="$TMP/not-a-repo"
+mkdir -p "$NONGIT_DIR"
+if bash -c "source '$TMP/zbx-lib.sh'; common_repo_name_for_repo '$NONGIT_DIR'" >/dev/null 2>&1; then
+  fail "common_repo_name_for_repo should return non-zero on non-git dir"
+else
+  ok "common_repo_name_for_repo returns non-zero on non-git dir"
+fi
+
+DOT_REPO="$TMP/.dotrepo"
+DOT_WT="$TMP/dotrepo-wt"
+mkdir -p "$DOT_REPO"
+echo '{}' > "$DOT_REPO/package.json"
+git -C "$DOT_REPO" init -q
+git -C "$DOT_REPO" config user.email test@example.com
+git -C "$DOT_REPO" config user.name Test
+git -C "$DOT_REPO" add package.json
+git -C "$DOT_REPO" commit -q -m init
+git -C "$DOT_REPO" worktree add -q -b dot-wt "$DOT_WT"
+if bash -c "source '$TMP/zbx-lib.sh'; common_repo_name_for_repo '$DOT_WT'" >/dev/null 2>&1; then
+  fail "common_repo_name_for_repo should reject leading-dot main repo name without aborting"
+else
+  ok "common_repo_name_for_repo returns non-zero for invalid main repo name"
+fi
+if (cd "$DOT_WT" && ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$BARE_CFG" bash "$ZBX" up --dry-run >/dev/null 2>&1); then
+  ok "invalid common repo name does not abort zbx up in worktree"
+else
+  fail "invalid common repo name aborted zbx up in worktree"
+fi
+
+# Completion alerts test infrastructure: stub osascript + live lifecycle podman stub + Tart boot stubs
+OSA_BIN="$TMP/osa-bin"
+mkdir -p "$OSA_BIN"
+cat > "$OSA_BIN/osascript" <<'EOF'
+#!/usr/bin/env bash
+printf 'OSA:' >> "$OSA_LOG"
+for arg in "$@"; do
+  printf ' [%s]' "$arg" >> "$OSA_LOG"
+done
+printf '\n' >> "$OSA_LOG"
+exit "${OSA_EXIT:-0}"
+EOF
+chmod +x "$OSA_BIN/osascript"
+
+LIFE_STUB="$TMP/podman-life"
+cat > "$LIFE_STUB" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  machine)
+    echo "running"
+    exit 0
+    ;;
+  image)
+    exit 0
+    ;;
+  container)
+    exit 0
+    ;;
+  inspect)
+    echo "true"
+    exit 0
+    ;;
+  ps|run|start)
+    exit 0
+    ;;
+  exec)
+    if [[ "$*" == *"tar -xf -"* ]]; then
+      cat >/dev/null
+      exit 0
+    fi
+    if [[ "$*" == *"install-hash"* && "$*" == *"mkdir -p"* ]]; then
+      echo "HASH_WRITTEN" >> "$LIFE_LOG"
+      exit 0
+    fi
+    if [[ "$*" == *"cat"* && "$*" == *"install-hash"* ]]; then
+      echo ""
+      exit 0
+    fi
+    if [[ "$*" == *"test -d"* ]]; then
+      echo "1"
+      exit 0
+    fi
+    if [[ "$*" == *"CI=true vp i"* ]]; then
+      echo "RUN_INSTALL" >> "$LIFE_LOG"
+      exit "${STUB_INSTALL_RC:-0}"
+    fi
+    if [[ "$*" == *"vp run build"* ]]; then
+      echo "RUN_BUILD" >> "$LIFE_LOG"
+      exit "${STUB_BUILD_RC:-0}"
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+chmod +x "$LIFE_STUB"
+
+TART_BOOT_STUB="$TMP/tart-boot-stub"
+cat > "$TART_BOOT_STUB" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  list)
+    if [[ "$*" == *"-q"* ]]; then
+      [[ -f "$TART_BOOT_EXISTS" ]] && echo "zbx-demo-vp"
+    else
+      echo '[]'
+    fi
+    ;;
+  clone)
+    touch "$TART_BOOT_EXISTS"
+    ;;
+  set)
+    ;;
+  run)
+    if [[ "${TART_BOOT_MODE:-ok}" == "timeout" ]]; then
+      sleep 3
+      exit 0
+    fi
+    touch "$TART_BOOT_READY"
+    sleep 1
+    ;;
+  exec)
+    if [[ "${TART_BOOT_MODE:-ok}" == "timeout" ]]; then
+      exit 1
+    fi
+    [[ -f "$TART_BOOT_READY" ]] && exit 0 || exit 1
+    ;;
+esac
+EOF
+chmod +x "$TART_BOOT_STUB"
+
+# Test 25: Notifications are OFF by default (and with ZBX_NOTIFY=0)
+: > "$TMP/osa.log"
+: > "$TMP/life.log"
+(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" LIFE_LOG="$TMP/life.log" ZBX_ENGINE="$LIFE_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" build >/dev/null)
+(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" LIFE_LOG="$TMP/life.log" ZBX_ENGINE="$LIFE_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" install >/dev/null)
+rm -f "$TMP/tb-exists" "$TMP/tb-ready"
+(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" TART_BOOT_EXISTS="$TMP/tb-exists" TART_BOOT_READY="$TMP/tb-ready" HOME="$TMP/fakehome" ZBX_ENGINE="$TART_BOOT_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" up --image macos-base >/dev/null)
+(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" LIFE_LOG="$TMP/life.log" ZBX_NOTIFY=0 ZBX_ENGINE="$LIFE_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" build >/dev/null)
+if [[ ! -s "$TMP/osa.log" ]]; then
+  ok "notifications are off by default and with ZBX_NOTIFY=0"
+else
+  fail "osascript should not be invoked when notifications are off: $(cat "$TMP/osa.log")"
+fi
+
+# Test 26: --notify and ZBX_NOTIFY=1/true notify on build success and build failure (preserving exact exit code)
+: > "$TMP/osa.log"
+: > "$TMP/life.log"
+(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" LIFE_LOG="$TMP/life.log" ZBX_ENGINE="$LIFE_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" build --notify >/dev/null)
+assert_contains "$(cat "$TMP/osa.log")" "[on run argv]" "--notify passes safe AppleScript argv handler"
+assert_contains "$(cat "$TMP/osa.log")" "[--] [zbx: demo-vp] [build succeeded]" "build --notify notifies on build success"
+
+: > "$TMP/osa.log"
+BUILD_FAIL_RC=0
+(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" LIFE_LOG="$TMP/life.log" STUB_BUILD_RC=42 ZBX_NOTIFY=1 ZBX_ENGINE="$LIFE_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" build >/dev/null) || BUILD_FAIL_RC=$?
+if (( BUILD_FAIL_RC == 42 )); then
+  ok "build failure preserves exact non-zero exit code (42) when ZBX_NOTIFY=1"
+else
+  fail "build failure expected exit 42, got $BUILD_FAIL_RC"
+fi
+assert_contains "$(cat "$TMP/osa.log")" "[--] [zbx: demo-vp] [build failed (exit 42)]" "ZBX_NOTIFY=1 notifies on build failure with exit code"
+
+: > "$TMP/osa.log"
+(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" LIFE_LOG="$TMP/life.log" ZBX_NOTIFY=true ZBX_ENGINE="$LIFE_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" build >/dev/null)
+assert_contains "$(cat "$TMP/osa.log")" "[--] [zbx: demo-vp] [build succeeded]" "ZBX_NOTIFY=true enables notifications"
+
+# Test 27: --notify and ZBX_NOTIFY=1 notify on install success and failure (preserving exit code and skipping hash on fail)
+: > "$TMP/osa.log"
+: > "$TMP/life.log"
+(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" LIFE_LOG="$TMP/life.log" ZBX_ENGINE="$LIFE_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" install --notify >/dev/null)
+assert_contains "$(cat "$TMP/osa.log")" "[--] [zbx: demo-vp] [install succeeded]" "install --notify notifies on install success"
+assert_contains "$(cat "$TMP/life.log")" "HASH_WRITTEN" "install writes hash on success"
+
+: > "$TMP/osa.log"
+: > "$TMP/life.log"
+INST_FAIL_RC=0
+(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" LIFE_LOG="$TMP/life.log" STUB_INSTALL_RC=23 ZBX_NOTIFY=1 ZBX_ENGINE="$LIFE_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" install >/dev/null) || INST_FAIL_RC=$?
+if (( INST_FAIL_RC == 23 )); then
+  ok "install failure preserves exact non-zero exit code (23) when ZBX_NOTIFY=1"
+else
+  fail "install failure expected exit 23, got $INST_FAIL_RC"
+fi
+assert_contains "$(cat "$TMP/osa.log")" "[--] [zbx: demo-vp] [install failed (exit 23)]" "ZBX_NOTIFY=1 notifies on install failure with exit code"
+assert_not_contains "$(cat "$TMP/life.log")" "HASH_WRITTEN" "install failure does not write install hash"
+
+# Test 28: --notify and ZBX_NOTIFY=1 notify on Tart VM boot success, early exit, and timeout
+: > "$TMP/osa.log"
+rm -f "$TMP/tb-exists" "$TMP/tb-ready"
+(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" TART_BOOT_EXISTS="$TMP/tb-exists" TART_BOOT_READY="$TMP/tb-ready" HOME="$TMP/fakehome" ZBX_ENGINE="$TART_BOOT_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" up --notify --image macos-base >/dev/null)
+assert_contains "$(cat "$TMP/osa.log")" "[--] [zbx: demo-vp] [Tart VM ready (zbx-demo-vp)]" "up --notify notifies on Tart VM boot ready"
+
+: > "$TMP/osa.log"
+if (cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" ZBX_TART_BOOT_TIMEOUT=10 ZBX_NOTIFY=1 HOME="$TMP/fakehome" ZBX_ENGINE="$TART_FAIL_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" up --image macos-base >/dev/null 2>&1); then
+  fail "tart boot early exit should fail with ZBX_NOTIFY=1"
+else
+  assert_contains "$(cat "$TMP/osa.log")" "[--] [zbx: demo-vp] [Tart VM boot failed (zbx-demo-vp)]" "ZBX_NOTIFY=1 notifies when Tart VM exits during boot"
+fi
+
+: > "$TMP/osa.log"
+rm -f "$TMP/tb-exists" "$TMP/tb-ready"
+if (cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" TART_BOOT_MODE=timeout TART_BOOT_EXISTS="$TMP/tb-exists" TART_BOOT_READY="$TMP/tb-ready" ZBX_TART_BOOT_TIMEOUT=1 HOME="$TMP/fakehome" ZBX_ENGINE="$TART_BOOT_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" up --notify --image macos-base >/dev/null 2>&1); then
+  fail "tart boot timeout should fail with --notify"
+else
+  assert_contains "$(cat "$TMP/osa.log")" "[--] [zbx: demo-vp] [Tart VM boot timed out after 1s (zbx-demo-vp)]" "up --notify notifies when Tart VM boot times out"
+fi
+
+# Test 29: --notify --dry-run prints planned osascript invocation without executing it
+: > "$TMP/osa.log"
+OUT_DRY_BUILD="$(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" build --notify --dry-run)"
+assert_contains "$OUT_DRY_BUILD" "+ osascript -e 'on run argv'" "build --notify --dry-run prints planned osascript command"
+assert_contains "$OUT_DRY_BUILD" "'build succeeded'" "build --notify --dry-run includes build completion message"
+
+OUT_DRY_INST="$(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" install --notify --dry-run)"
+assert_contains "$OUT_DRY_INST" "+ osascript -e 'on run argv'" "install --notify --dry-run prints planned osascript command"
+assert_contains "$OUT_DRY_INST" "'install succeeded'" "install --notify --dry-run includes install completion message"
+
+OUT_DRY_TART="$(cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" ZBX_CONFIG_DIR="$TART_CFG" bash "$ZBX" up --notify --dry-run)"
+assert_contains "$OUT_DRY_TART" "+ osascript -e 'on run argv'" "tart up --notify --dry-run prints planned osascript command"
+assert_contains "$OUT_DRY_TART" "'Tart VM ready (zbx-demo-vp)'" "tart up --notify --dry-run includes Tart ready message"
+
+if [[ ! -s "$TMP/osa.log" ]]; then
+  ok "--notify --dry-run never executes osascript"
+else
+  fail "--notify --dry-run unexpectedly executed osascript: $(cat "$TMP/osa.log")"
+fi
+
+OUT_DRY_OFF="$(cd "$REPO" && ZBX_ENGINE="$STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" build --dry-run)"
+assert_not_contains "$OUT_DRY_OFF" "osascript" "build --dry-run without --notify omits osascript"
+
+# Test 30: Silent fallback when osascript is absent from PATH or exits non-zero
+NO_OSA_BIN="$TMP/no-osa-bin"
+mkdir -p "$NO_OSA_BIN"
+for tool in bash sh env git sed awk tr grep tar shasum sha256sum basename dirname cat mkdir rm mv sleep tail kill nohup touch head find chmod cp readlink; do
+  if tool_path="$(command -v "$tool" 2>/dev/null)"; then
+    ln -sf "$tool_path" "$NO_OSA_BIN/$tool"
+  fi
+done
+
+if (PATH="$NO_OSA_BIN" command -v osascript >/dev/null 2>&1); then
+  fail "test setup error: osascript should not be on NO_OSA_BIN PATH"
+else
+  ok "verified osascript absent from isolated test PATH"
+fi
+
+if (cd "$REPO" && PATH="$NO_OSA_BIN" LIFE_LOG="$TMP/life.log" ZBX_ENGINE="$LIFE_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" build --notify >/dev/null 2>"$TMP/noosa.err") && [[ ! -s "$TMP/noosa.err" ]]; then
+  ok "build --notify silently succeeds when osascript is absent from PATH"
+else
+  fail "build --notify failed when osascript is absent: $(cat "$TMP/noosa.err")"
+fi
+
+if (cd "$REPO" && PATH="$OSA_BIN:$PATH" OSA_LOG="$TMP/osa.log" OSA_EXIT=1 LIFE_LOG="$TMP/life.log" ZBX_ENGINE="$LIFE_STUB" ZBX_CONFIG_DIR="$TMP/emptycfg" bash "$ZBX" build --notify >/dev/null 2>"$TMP/failosa.err") && [[ ! -s "$TMP/failosa.err" ]]; then
+  ok "build --notify silently succeeds when osascript returns non-zero"
+else
+  fail "build --notify failed when osascript returned non-zero: $(cat "$TMP/failosa.err")"
+fi
+
 printf '\nPassed: %d, Failed: %d\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))
