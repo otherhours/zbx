@@ -7,6 +7,9 @@ set -euo pipefail
 
 ZBX_VERSION="0.1.0"
 CONTAINER_PREFIX="zbx-"
+PROXY_PREFIX="zbx-proxy-"
+NET_PREFIX="zbx-net-"
+PROXY_PLACEHOLDER="zbx-proxy-placeholder"
 DEFAULT_CONFIG_DIR="${ZBX_CONFIG_DIR:-$HOME/.config/zbx}"
 DEFAULT_DEST="/work"
 DEFAULT_TART_DEST="~/work"
@@ -54,6 +57,7 @@ Usage:
   zbx pull    [--name <n>] [--dir <guest-dir>] [--dry-run] <remote-path> [local-path]
   zbx exec    [--name <n>] [--dir /work] [--dry-run] [--] <command...>
   zbx shell   [--name <n>] [--dir /work] [--dry-run]
+  zbx egress  [--name <n>] [--blocked-only] [--all] [--tail <n>] [--clear] [--dry-run]
   zbx status  [--name <n>]
   zbx down    [--name <n>] [--dry-run]
   zbx images  build [base|js|vp|all] [--dry-run]
@@ -66,7 +70,8 @@ Profiles (host-side only, never read from inside repos):
 
 Supported profile keys:
   ENGINE, IMAGE, MEMORY, CPUS, NETWORK, PORTS, READONLY, DEST, TOOL,
-  INSTALL_CMD, DEV_CMD, TEST_CMD, CHECK_CMD, BUILD_CMD, PRESERVE
+  INSTALL_CMD, DEV_CMD, TEST_CMD, CHECK_CMD, BUILD_CMD, PRESERVE,
+  ALLOW_HOSTS, SECRET_HEADERS
 
 Environment:
   ZBX_ENGINE      podman, docker, tart, or path to binary (auto-detects podman then docker)
@@ -74,6 +79,7 @@ Environment:
   ZBX_CACHE_DIR   cache directory (default: ~/.cache/zbx)
   ZBX_MEMORY      default memory limit (default: 4g)
   ZBX_CPUS        default cpu limit (default: 4)
+  ZBX_PROXY_IMAGE sidecar image for ALLOW_HOSTS proxy (default: localhost/dev-base:latest)
   ZBX_TART_BOOT_TIMEOUT  seconds to wait for Tart guest agent on boot (default: 120)
   ZBX_NOTIFY      send macOS desktop notifications on build/install/Tart boot (1 or true; off by default)
 EOF
@@ -388,6 +394,374 @@ cname() {
   printf '%s%s' "$CONTAINER_PREFIX" "$1"
 }
 
+proxy_cname() {
+  printf '%s%s' "$PROXY_PREFIX" "$1"
+}
+
+net_cname() {
+  printf '%s%s' "$NET_PREFIX" "$1"
+}
+
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+file_mode_octal() {
+  local f="$1"
+  if stat -L -f '%Lp' "$f" >/dev/null 2>&1; then
+    stat -L -f '%Lp' "$f"
+  elif stat -L -c '%a' "$f" >/dev/null 2>&1; then
+    stat -L -c '%a' "$f"
+  else
+    printf '000\n'
+  fi
+}
+
+validate_exact_host() {
+  local host="${1:-}"
+  local ctx="${2:-hostname}"
+  [[ -n "$host" ]] || die "empty host in $ctx"
+  (( ${#host} <= 253 )) || die "hostname too long in $ctx: $host"
+  local re='^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*$'
+  [[ "$host" =~ $re ]] || die "invalid hostname in $ctx: $host"
+}
+
+validate_allow_host() {
+  local tok="${1:-}"
+  [[ -n "$tok" ]] || die "empty entry in ALLOW_HOSTS"
+  (( ${#tok} <= 253 )) || die "ALLOW_HOSTS entry too long: $tok"
+  if [[ "$tok" == "*."* ]]; then
+    local wre='^\*\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$'
+    [[ "$tok" =~ $wre ]] || die "invalid wildcard in ALLOW_HOSTS (require at least two labels after '*.', e.g. *.example.com): $tok"
+  else
+    [[ "$tok" != *"*"* ]] || die "invalid wildcard in ALLOW_HOSTS: $tok"
+    validate_exact_host "$tok" "ALLOW_HOSTS"
+  fi
+}
+
+validate_header_name() {
+  local h="${1:-}"
+  local hre='^[A-Za-z0-9-]+$'
+  [[ "$h" =~ $hre ]] || die "invalid header name in SECRET_HEADERS: $h"
+  local h_lc
+  h_lc="$(to_lower "$h")"
+  case "$h_lc" in
+    host|connection|content-length|transfer-encoding|proxy-authorization|proxy-connection|upgrade|te|keep-alive|trailer)
+      die "forbidden hop-by-hop/reserved header in SECRET_HEADERS: $h"
+      ;;
+  esac
+}
+
+validate_env_var_name() {
+  local v="${1:-}"
+  local ctx="${2:-SECRET_HEADERS}"
+  local vre='^[A-Za-z_][A-Za-z0-9_]*$'
+  [[ "$v" =~ $vre ]] || die "invalid env var name in $ctx: $v"
+}
+
+validate_secret_file_path() {
+  local p="${1:-}"
+  [[ -n "$p" ]] || die "empty file path in SECRET_HEADERS"
+  [[ "$p" != *".."* ]] || die "SECRET_HEADERS file path must not contain '..': $p"
+  if printf '%s' "$p" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    die "SECRET_HEADERS file path contains control characters: $p"
+  fi
+}
+
+# Parsed egress configuration (Bash 3.2 parallel arrays; never uses declare -A).
+EGRESS_ALLOW_HOSTS=()
+EGRESS_SEC_HOSTS=()
+EGRESS_SEC_HEADERS=()
+EGRESS_SEC_SOURCES=()
+EGRESS_SEC_IS_BEARER=()
+EGRESS_SEC_KINDS=()
+EGRESS_SEC_TARGETS=()
+EGRESS_SEC_WORKLOAD_ENVS=()
+EGRESS_SEC_VALUES=()
+
+reset_egress_state() {
+  EGRESS_ALLOW_HOSTS=()
+  EGRESS_SEC_HOSTS=()
+  EGRESS_SEC_HEADERS=()
+  EGRESS_SEC_SOURCES=()
+  EGRESS_SEC_IS_BEARER=()
+  EGRESS_SEC_KINDS=()
+  EGRESS_SEC_TARGETS=()
+  EGRESS_SEC_WORKLOAD_ENVS=()
+  EGRESS_SEC_VALUES=()
+}
+
+host_matches_allow_hosts() {
+  local host_lc="$1"
+  local pat suffix
+  for pat in ${EGRESS_ALLOW_HOSTS[@]+"${EGRESS_ALLOW_HOSTS[@]}"}; do
+    if [[ "$pat" == "*."* ]]; then
+      suffix="${pat#\*}"
+      if [[ "$host_lc" == *"$suffix" && "${#host_lc}" -gt "${#suffix}" ]]; then
+        return 0
+      fi
+    elif [[ "$pat" == "$host_lc" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+parse_egress_config() {
+  local allow_str="${1:-}"
+  local secret_str="${2:-}"
+  reset_egress_state
+
+  local -a allow_tokens=()
+  if [[ -n "$allow_str" ]]; then
+    read -r -a allow_tokens <<< "$allow_str"
+  fi
+
+  local tok tok_lc existing dup
+  for tok in ${allow_tokens[@]+"${allow_tokens[@]}"}; do
+    validate_allow_host "$tok"
+    tok_lc="$(to_lower "$tok")"
+    dup=0
+    for existing in ${EGRESS_ALLOW_HOSTS[@]+"${EGRESS_ALLOW_HOSTS[@]}"}; do
+      if [[ "$existing" == "$tok_lc" ]]; then
+        dup=1
+        break
+      fi
+    done
+    (( dup )) || EGRESS_ALLOW_HOSTS+=("$tok_lc")
+  done
+
+  local -a sec_tokens=()
+  if [[ -n "$secret_str" ]]; then
+    read -r -a sec_tokens <<< "$secret_str"
+  fi
+
+  local rule pipes n_pipes host host_lc rest header header_lc source workload_env
+  local src_rest is_bearer kind target i prev_h_lc
+  for rule in ${sec_tokens[@]+"${sec_tokens[@]}"}; do
+    (( ${#EGRESS_ALLOW_HOSTS[@]} > 0 )) || die "SECRET_HEADERS requires ALLOW_HOSTS to allow target host (rule: $rule)"
+
+    pipes="${rule//[^|]/}"
+    n_pipes="${#pipes}"
+    (( n_pipes == 2 || n_pipes == 3 )) || die "invalid SECRET_HEADERS rule (expected <host>|<header-name>|<source>[|<workload-env>]): $rule"
+
+    host="${rule%%|*}"
+    rest="${rule#*|}"
+    header="${rest%%|*}"
+    rest="${rest#*|}"
+    workload_env=""
+    if (( n_pipes == 3 )); then
+      source="${rest%%|*}"
+      workload_env="${rest#*|}"
+      [[ -n "$workload_env" ]] || die "empty workload-env in SECRET_HEADERS rule: $rule"
+    else
+      source="$rest"
+    fi
+
+    [[ "$host" != *"*"* ]] || die "SECRET_HEADERS host must be an exact hostname (wildcards forbidden): $host"
+    validate_exact_host "$host" "SECRET_HEADERS"
+    host_lc="$(to_lower "$host")"
+    host_matches_allow_hosts "$host_lc" || die "SECRET_HEADERS host '$host' is not allowed by ALLOW_HOSTS"
+
+    validate_header_name "$header"
+    header_lc="$(to_lower "$header")"
+    for (( i = 0; i < ${#EGRESS_SEC_HOSTS[@]}; i++ )); do
+      prev_h_lc="$(to_lower "${EGRESS_SEC_HEADERS[i]}")"
+      if [[ "${EGRESS_SEC_HOSTS[i]}" == "$host_lc" && "$prev_h_lc" == "$header_lc" ]]; then
+        die "duplicate SECRET_HEADERS rule for host '$host' and header '$header'"
+      fi
+    done
+
+    is_bearer=0
+    src_rest="$source"
+    if [[ "$src_rest" == bearer:* ]]; then
+      is_bearer=1
+      src_rest="${src_rest#bearer:}"
+    fi
+
+    if [[ "$src_rest" == env:* ]]; then
+      kind="env"
+      target="${src_rest#env:}"
+      validate_env_var_name "$target" "SECRET_HEADERS source"
+      if [[ -z "$workload_env" ]]; then
+        workload_env="$target"
+      else
+        validate_env_var_name "$workload_env" "SECRET_HEADERS workload-env"
+      fi
+    elif [[ "$src_rest" == file:* ]]; then
+      kind="file"
+      target="${src_rest#file:}"
+      validate_secret_file_path "$target"
+      if [[ -z "$workload_env" ]]; then
+        workload_env="ZBX_SECRET_$(printf '%s' "$header" | tr '[:lower:]-' '[:upper:]_')"
+      else
+        validate_env_var_name "$workload_env" "SECRET_HEADERS workload-env"
+      fi
+    else
+      die "invalid SECRET_HEADERS source '$source' (expected env:<VAR>, bearer:env:<VAR>, file:<path>, or bearer:file:<path>)"
+    fi
+
+    EGRESS_SEC_HOSTS+=("$host_lc")
+    EGRESS_SEC_HEADERS+=("$header")
+    EGRESS_SEC_SOURCES+=("$source")
+    EGRESS_SEC_IS_BEARER+=("$is_bearer")
+    EGRESS_SEC_KINDS+=("$kind")
+    EGRESS_SEC_TARGETS+=("$target")
+    EGRESS_SEC_WORKLOAD_ENVS+=("$workload_env")
+  done
+}
+
+# Canonical non-secret descriptor for spec-hash integration (NEVER reads secret values).
+compute_egress_spec_canonical() {
+  local allow_str="${1-$PROF_ALLOW_HOSTS}"
+  local secret_str="${2-$PROF_SECRET_HEADERS}"
+  [[ -n "$allow_str" || -n "$secret_str" ]] || return 0
+
+  parse_egress_config "$allow_str" "$secret_str"
+
+  local allow_canon=""
+  if (( ${#EGRESS_ALLOW_HOSTS[@]} > 0 )); then
+    allow_canon="$(printf '%s\n' "${EGRESS_ALLOW_HOSTS[@]}" | LC_ALL=C sort -u | paste -sd ',' -)"
+  fi
+
+  local sec_canon=""
+  if (( ${#EGRESS_SEC_HOSTS[@]} > 0 )); then
+    local i
+    sec_canon="$({
+      for (( i = 0; i < ${#EGRESS_SEC_HOSTS[@]}; i++ )); do
+        printf '%s|%s|%s|%s\n' \
+          "${EGRESS_SEC_HOSTS[i]}" \
+          "$(to_lower "${EGRESS_SEC_HEADERS[i]}")" \
+          "${EGRESS_SEC_SOURCES[i]}" \
+          "${EGRESS_SEC_WORKLOAD_ENVS[i]}"
+      done
+    } | LC_ALL=C sort -u | paste -sd ',' -)"
+  fi
+
+  printf 'allow_hosts=%s;secret_headers=%s\n' "$allow_canon" "$sec_canon"
+}
+
+resolve_egress_secrets() {
+  EGRESS_SEC_VALUES=()
+  local i host header kind target is_bearer val fpath mode_oct mode_val raw_x
+  for (( i = 0; i < ${#EGRESS_SEC_HOSTS[@]}; i++ )); do
+    host="${EGRESS_SEC_HOSTS[i]}"
+    header="${EGRESS_SEC_HEADERS[i]}"
+    kind="${EGRESS_SEC_KINDS[i]}"
+    target="${EGRESS_SEC_TARGETS[i]}"
+    is_bearer="${EGRESS_SEC_IS_BEARER[i]}"
+
+    if [[ "$kind" == "env" ]]; then
+      val="${!target:-}"
+      [[ -n "$val" ]] || die "SECRET_HEADERS host env var '$target' is unset or empty (for host $host)"
+    else
+      fpath="$target"
+      if [[ "$fpath" == "~/"* ]]; then
+        fpath="${HOME}/${fpath#\~/}"
+      fi
+      [[ -f "$fpath" && -r "$fpath" ]] || die "SECRET_HEADERS secret file not found or not readable regular file: $fpath"
+      mode_oct="$(file_mode_octal "$fpath")"
+      if [[ "$mode_oct" =~ ^[0-7]+$ ]]; then
+        mode_val=$(( 8#$mode_oct ))
+        if (( (mode_val & 8#044) != 0 )); then
+          warn "secret file '$fpath' is group/world-readable (mode $mode_oct); consider: chmod 600 $fpath"
+        fi
+      fi
+      # Sentinel preserves trailing newlines so we strip at most one trailing LF/CRLF.
+      raw_x="$(cat "$fpath"; printf 'x')"
+      val="${raw_x%x}"
+      if [[ "$val" == *$'\r\n' ]]; then
+        val="${val%$'\r\n'}"
+      elif [[ "$val" == *$'\n' ]]; then
+        val="${val%$'\n'}"
+      fi
+      [[ -n "$val" ]] || die "SECRET_HEADERS secret file is empty: $fpath"
+    fi
+
+    case "$val" in
+      *$'\n'*|*$'\r'*)
+        die "SECRET_HEADERS value for host '$host' header '$header' must not contain CR/LF"
+        ;;
+    esac
+
+    if (( is_bearer )); then
+      val="Bearer ${val}"
+    fi
+    EGRESS_SEC_VALUES+=("$val")
+  done
+}
+
+# Pure-Bash JSON string encoder (shell builtins only — never puts secrets in argv/ps).
+print_json_string() {
+  local s="$1"
+  local i len="${#s}" ch
+  printf '"'
+  for (( i = 0; i < len; i++ )); do
+    ch="${s:i:1}"
+    case "$ch" in
+      '"')  printf '\\"' ;;
+      '\')  printf '\\\\' ;;
+      $'\t') printf '\\t' ;;
+      $'\r') printf '\\r' ;;
+      $'\n') printf '\\n' ;;
+      $'\b') printf '\\b' ;;
+      $'\f') printf '\\f' ;;
+      *)    printf '%s' "$ch" ;;
+    esac
+  done
+  printf '"'
+}
+
+# Build proxy config JSON to stdout using Bash builtins only (safe to pipe into exec -i).
+emit_egress_config_json() {
+  local i j
+  printf '{"allow_hosts":['
+  for (( i = 0; i < ${#EGRESS_ALLOW_HOSTS[@]}; i++ )); do
+    (( i > 0 )) && printf ','
+    print_json_string "${EGRESS_ALLOW_HOSTS[i]}"
+  done
+  printf '],"secret_headers":{'
+
+  local -a uniq_hosts=()
+  local h existing dup
+  for (( i = 0; i < ${#EGRESS_SEC_HOSTS[@]}; i++ )); do
+    h="${EGRESS_SEC_HOSTS[i]}"
+    dup=0
+    for existing in ${uniq_hosts[@]+"${uniq_hosts[@]}"}; do
+      if [[ "$existing" == "$h" ]]; then
+        dup=1
+        break
+      fi
+    done
+    (( dup )) || uniq_hosts+=("$h")
+  done
+
+  local first_rule
+  for (( i = 0; i < ${#uniq_hosts[@]}; i++ )); do
+    (( i > 0 )) && printf ','
+    h="${uniq_hosts[i]}"
+    print_json_string "$h"
+    printf ':['
+    first_rule=1
+    for (( j = 0; j < ${#EGRESS_SEC_HOSTS[@]}; j++ )); do
+      if [[ "${EGRESS_SEC_HOSTS[j]}" == "$h" ]]; then
+        (( first_rule )) || printf ','
+        first_rule=0
+        printf '{"header":'
+        print_json_string "${EGRESS_SEC_HEADERS[j]}"
+        printf ',"value":'
+        print_json_string "${EGRESS_SEC_VALUES[j]}"
+        printf '}'
+      fi
+    done
+    printf ']'
+  done
+
+  printf '},"placeholder":'
+  print_json_string "$PROXY_PLACEHOLDER"
+  printf ',"log_path":"/run/zbx/egress.log"}\n'
+}
+
 default_repo_root() {
   if git rev-parse --show-toplevel >/dev/null 2>&1; then
     git rev-parse --show-toplevel
@@ -455,6 +829,8 @@ PROF_TEST_CMD=""
 PROF_CHECK_CMD=""
 PROF_BUILD_CMD=""
 PROF_PRESERVE=""
+PROF_ALLOW_HOSTS=""
+PROF_SECRET_HEADERS=""
 
 reset_profile() {
   PROF_SOURCE_FILE=""
@@ -474,6 +850,8 @@ reset_profile() {
   PROF_CHECK_CMD=""
   PROF_BUILD_CMD=""
   PROF_PRESERVE=""
+  PROF_ALLOW_HOSTS=""
+  PROF_SECRET_HEADERS=""
 }
 
 strip_matching_quotes() {
@@ -494,7 +872,7 @@ load_profile() {
   local name="$1"
   validate_name "$name"
   reset_profile
-  local pfile="$DEFAULT_CONFIG_DIR/repos/${name}.env"
+  local pfile="${PROF_SOURCE_FILE:-$DEFAULT_CONFIG_DIR/repos/${name}.env}"
   [[ -f "$pfile" ]] || return 0
   PROF_SOURCE_FILE="$pfile"
   PROF_LOADED_NAME="$name"
@@ -528,8 +906,10 @@ load_profile() {
       DEV_CMD)     PROF_DEV_CMD="$val" ;;
       TEST_CMD)    PROF_TEST_CMD="$val" ;;
       CHECK_CMD)   PROF_CHECK_CMD="$val" ;;
-      BUILD_CMD)   PROF_BUILD_CMD="$val" ;;
-      PRESERVE)    PROF_PRESERVE="$val" ;;
+      BUILD_CMD)      PROF_BUILD_CMD="$val" ;;
+      PRESERVE)       PROF_PRESERVE="$val" ;;
+      ALLOW_HOSTS)    PROF_ALLOW_HOSTS="$val" ;;
+      SECRET_HEADERS) PROF_SECRET_HEADERS="$val" ;;
       *) die "$pfile:$lineno: unknown profile key '$key'" ;;
     esac
   done < "$pfile"
@@ -672,19 +1052,35 @@ ensure_machine() {
   fi
 }
 
-container_exists() {
+raw_container_exists() {
   if (( DRY_RUN )); then
     return 1
   fi
   init_engine
-  local cn
-  cn="$(cname "$1")"
+  local cn="$1"
   if [[ "$ENGINE_KIND" == "docker" ]]; then
     "$ENGINE_BIN" container inspect "$cn" >/dev/null 2>&1
   elif [[ "$ENGINE_KIND" == "tart" ]]; then
     "$ENGINE_BIN" list --source local -q 2>/dev/null | grep -Fxq -- "$cn"
   else
     "$ENGINE_BIN" container exists "$cn" >/dev/null 2>&1
+  fi
+}
+
+container_exists() {
+  raw_container_exists "$(cname "$1")"
+}
+
+network_exists() {
+  if (( DRY_RUN )); then
+    return 1
+  fi
+  init_engine
+  local net="$1"
+  if [[ "$ENGINE_KIND" == "docker" ]]; then
+    "$ENGINE_BIN" network inspect "$net" >/dev/null 2>&1
+  else
+    "$ENGINE_BIN" network exists "$net" >/dev/null 2>&1
   fi
 }
 
@@ -697,13 +1093,12 @@ image_exists() {
   fi
 }
 
-container_running() {
+raw_container_running() {
   if (( DRY_RUN )); then
     return 0
   fi
   init_engine
-  local cn
-  cn="$(cname "$1")"
+  local cn="$1"
   if [[ "$ENGINE_KIND" == "tart" ]]; then
     if command -v jq >/dev/null 2>&1; then
       "$ENGINE_BIN" list --source local --format json 2>/dev/null \
@@ -715,6 +1110,10 @@ container_running() {
     return $?
   fi
   [[ "$("$ENGINE_BIN" inspect --format '{{.State.Running}}' "$cn" 2>/dev/null || echo false)" == "true" ]]
+}
+
+container_running() {
+  raw_container_running "$(cname "$1")"
 }
 
 tart_wait_ready() {
@@ -1157,8 +1556,10 @@ check_container_spec_drift() {
 destroy_box() {
   local name="$1"
   local quiet_missing="${2:-0}"
-  local cn
+  local cn proxy_cn net_cn
   cn="$(cname "$name")"
+  proxy_cn="$(proxy_cname "$name")"
+  net_cn="$(net_cname "$name")"
 
   if [[ "$(peek_engine_kind)" == "tart" ]]; then
     if (( DRY_RUN )); then
@@ -1185,11 +1586,27 @@ destroy_box() {
 
   if (( DRY_RUN )); then
     run_engine rm -f "$cn"
+    if [[ -n "$PROF_ALLOW_HOSTS" || -n "$PROF_SECRET_HEADERS" ]]; then
+      run_engine rm -f "$proxy_cn"
+      run_engine network rm "$net_cn"
+    fi
     return 0
   fi
   init_engine
+  local removed=0
   if container_exists "$name"; then
     run_engine_quiet rm -f "$cn"
+    removed=1
+  fi
+  if raw_container_exists "$proxy_cn"; then
+    run_engine_quiet rm -f "$proxy_cn"
+    removed=1
+  fi
+  if network_exists "$net_cn"; then
+    run_engine_quiet network rm "$net_cn"
+    removed=1
+  fi
+  if (( removed )); then
     echo "zbx: destroyed: $name"
   elif (( ! quiet_missing )); then
     echo "zbx: not found: $name"
@@ -1248,6 +1665,84 @@ check_port_conflicts() {
   done
 }
 
+resolve_proxy_script() {
+  if [[ -f "$DEFAULT_CONFIG_DIR/images/zbx-egress-proxy.py" ]]; then
+    printf '%s\n' "$DEFAULT_CONFIG_DIR/images/zbx-egress-proxy.py"
+  elif [[ -f "$REPO_SHARE_DIR/images/zbx-egress-proxy.py" ]]; then
+    printf '%s\n' "$REPO_SHARE_DIR/images/zbx-egress-proxy.py"
+  else
+    die "egress proxy script not found (checked $DEFAULT_CONFIG_DIR/images/zbx-egress-proxy.py and $REPO_SHARE_DIR/images/zbx-egress-proxy.py)"
+  fi
+}
+
+rollback_egress_setup() {
+  local cn="$1"
+  local proxy_cn="$2"
+  local net_cn="$3"
+  EGRESS_SEC_VALUES=()
+  (( ! DRY_RUN )) || return 0
+  if raw_container_exists "$cn"; then
+    "$ENGINE_BIN" rm -f "$cn" >/dev/null 2>&1 || true
+  fi
+  if raw_container_exists "$proxy_cn"; then
+    "$ENGINE_BIN" rm -f "$proxy_cn" >/dev/null 2>&1 || true
+  fi
+  if network_exists "$net_cn"; then
+    "$ENGINE_BIN" network rm "$net_cn" >/dev/null 2>&1 || true
+  fi
+}
+
+wait_proxy_ready() {
+  local proxy_cn="$1"
+  local max_tries="${ZBX_PROXY_READY_TRIES:-20}"
+  [[ "$max_tries" =~ ^[1-9][0-9]*$ ]] || max_tries=20
+  local i
+  for (( i = 0; i < max_tries; i++ )); do
+    if "$ENGINE_BIN" exec "$proxy_cn" python3 -c \
+      'import socket; s = socket.create_connection(("127.0.0.1", 8080), 0.5); s.close()' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+bootstrap_egress_proxy() {
+  local proxy_cn="$1"
+  local proxy_script="$2"
+
+  if (( DRY_RUN )); then
+    printf '+ %s exec -i %s sh -c %s < %s\n' \
+      "$(quote_arg "$(dry_engine_label)")" \
+      "$(quote_arg "$proxy_cn")" \
+      "$(quote_arg 'cat > /run/zbx/egress_proxy.py')" \
+      "$(quote_arg "$proxy_script")"
+    printf '+ <config.json via stdin> | %s exec -i %s sh -c %s\n' \
+      "$(quote_arg "$(dry_engine_label)")" \
+      "$(quote_arg "$proxy_cn")" \
+      "$(quote_arg 'umask 077 && cat > /run/zbx/config.json')"
+    run_engine exec -d "$proxy_cn" python3 /run/zbx/egress_proxy.py /run/zbx/config.json
+    return 0
+  fi
+
+  if ! "$ENGINE_BIN" exec -i "$proxy_cn" sh -c 'cat > /run/zbx/egress_proxy.py' < "$proxy_script"; then
+    return 1
+  fi
+  if ! emit_egress_config_json | "$ENGINE_BIN" exec -i "$proxy_cn" sh -c 'umask 077 && cat > /run/zbx/config.json'; then
+    EGRESS_SEC_VALUES=()
+    return 1
+  fi
+  EGRESS_SEC_VALUES=()
+
+  if ! run_engine_quiet exec -d "$proxy_cn" python3 /run/zbx/egress_proxy.py /run/zbx/config.json; then
+    return 1
+  fi
+  if ! wait_proxy_ready "$proxy_cn"; then
+    return 1
+  fi
+  return 0
+}
+
 do_up() {
   local name="$1"
   local image="$2"
@@ -1262,6 +1757,20 @@ do_up() {
   validate_memory "$memory"
   validate_cpus "$cpus"
 
+  local egress_enabled=0
+  if [[ -n "$PROF_ALLOW_HOSTS" || -n "$PROF_SECRET_HEADERS" ]]; then
+    if [[ "$(peek_engine_kind)" == "tart" ]]; then
+      die "tart engine does not support ALLOW_HOSTS / SECRET_HEADERS egress proxy yet"
+    fi
+    if [[ "$network" == "none" ]]; then
+      die "ALLOW_HOSTS cannot be combined with --network none"
+    fi
+    parse_egress_config "$PROF_ALLOW_HOSTS" "$PROF_SECRET_HEADERS"
+    if (( ${#EGRESS_ALLOW_HOSTS[@]} > 0 )); then
+      egress_enabled=1
+    fi
+  fi
+
   if [[ "$(peek_engine_kind)" == "tart" ]]; then
     (( DRY_RUN )) || init_engine
     do_up_tart "$name" "$image" "$network" "$memory" "$cpus" "$readonly_fs" "$@"
@@ -1269,6 +1778,13 @@ do_up() {
   fi
 
   validate_image "$image"
+
+  local proxy_image="${ZBX_PROXY_IMAGE:-localhost/dev-base:latest}"
+  local proxy_script=""
+  if (( egress_enabled )); then
+    validate_image "$proxy_image"
+    proxy_script="$(resolve_proxy_script)"
+  fi
 
   local -a PORT_FLAGS=()
   local -a LOCAL_PORTS=()
@@ -1281,7 +1797,11 @@ do_up() {
   ports_canon="$(canonicalize_ports "$@")"
   ro_val="0"
   (( readonly_fs )) && ro_val="1"
-  egress_canon="${SPEC_EGRESS_CANONICAL:-}"
+  if (( egress_enabled )); then
+    egress_canon="$(compute_egress_spec_canonical)"
+  else
+    egress_canon="${SPEC_EGRESS_CANONICAL:-}"
+  fi
   want_hash="$(compute_spec_hash "$image" "$memory" "$cpus" "$network" "$ro_val" "$ports_canon" "$egress_canon")"
 
   ensure_machine
@@ -1290,33 +1810,57 @@ do_up() {
     if ! image_exists "$image"; then
       die "image '$image' not found (run: zbx images build all)"
     fi
+    if (( egress_enabled )) && ! image_exists "$proxy_image"; then
+      die "proxy image '$proxy_image' not found (run: zbx images build base, or set ZBX_PROXY_IMAGE)"
+    fi
   fi
 
-  local cn
+  local cn proxy_cn net_cn
   cn="$(cname "$name")"
+  proxy_cn="$(proxy_cname "$name")"
+  net_cn="$(net_cname "$name")"
+
   if (( RECREATE )); then
     if (( ! DRY_RUN )); then
       check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+      if (( egress_enabled )); then
+        resolve_egress_secrets
+      fi
     fi
     destroy_box "$name" 1
   elif container_exists "$name"; then
-    if ! container_running "$name"; then
-      if (( ! DRY_RUN )); then
-        check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
-        check_container_spec_drift "$name" "$cn" "$want_hash" "$image" "$memory" "$cpus" "$network" "$ro_val" "$ports_canon" "$egress_canon"
-      fi
-      run_engine_quiet start "$cn"
-    elif (( ! DRY_RUN )); then
+    if ! container_running "$name" && (( ! DRY_RUN )); then
+      check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+    fi
+    if (( ! DRY_RUN )); then
       check_container_spec_drift "$name" "$cn" "$want_hash" "$image" "$memory" "$cpus" "$network" "$ro_val" "$ports_canon" "$egress_canon"
+    fi
+    if (( egress_enabled )) && raw_container_exists "$proxy_cn"; then
+      if ! raw_container_running "$proxy_cn"; then
+        if (( ! DRY_RUN )); then
+          resolve_egress_secrets
+        fi
+        run_engine_quiet start "$proxy_cn"
+        if ! bootstrap_egress_proxy "$proxy_cn" "$proxy_script"; then
+          die "failed to restart egress proxy inside '$proxy_cn'"
+        fi
+      fi
+    fi
+    if ! container_running "$name"; then
+      run_engine_quiet start "$cn"
     fi
     echo "zbx: ready (existing): $name ($cn)"
     return 0
   else
     if (( ! DRY_RUN )); then
       check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+      if (( egress_enabled )); then
+        resolve_egress_secrets
+      fi
     fi
   fi
 
+  local workload_network="$network"
   local -a extra_flags=()
   if (( readonly_fs )); then
     extra_flags+=(
@@ -1324,6 +1868,80 @@ do_up() {
       --tmpfs "/home/dev:rw,nosuid,nodev,mode=1777,size=2g"
       --tmpfs "/work:rw,nosuid,nodev,mode=1777,size=4g"
     )
+  fi
+
+  if (( egress_enabled )); then
+    workload_network="$net_cn"
+
+    if ! run_engine_quiet network create --internal \
+      --label "zbx=true" \
+      --label "zbx.name=$name" \
+      "$net_cn"; then
+      rollback_egress_setup "$cn" "$proxy_cn" "$net_cn"
+      die "failed to create internal network '$net_cn'"
+    fi
+
+    # Proxy sidecar: zero host mounts, read-only rootfs, locked-down capabilities.
+    # /run/zbx uses mode=1777 so non-root USER dev (uid 1001) in dev-base can write
+    # while config.json itself is written with umask 077 (0600) and unlinked on startup.
+    if ! run_engine_quiet run -d \
+      --name "$proxy_cn" \
+      --hostname "$proxy_cn" \
+      --network bridge \
+      --memory 256m \
+      --cpus 1 \
+      --read-only \
+      --tmpfs "/run/zbx:rw,nosuid,nodev,noexec,mode=1777,size=16m" \
+      --tmpfs "/tmp:rw,nosuid,nodev,noexec,size=64m" \
+      --cap-drop=ALL \
+      --security-opt=no-new-privileges \
+      --pids-limit=512 \
+      --label "zbx=true" \
+      --label "zbx.name=$name" \
+      --label "zbx.role=proxy" \
+      "$proxy_image" \
+      sleep infinity; then
+      rollback_egress_setup "$cn" "$proxy_cn" "$net_cn"
+      die "failed to start egress proxy sidecar '$proxy_cn'"
+    fi
+
+    if ! run_engine_quiet network connect "$net_cn" "$proxy_cn"; then
+      rollback_egress_setup "$cn" "$proxy_cn" "$net_cn"
+      die "failed to connect egress proxy '$proxy_cn' to internal network '$net_cn'"
+    fi
+
+    if ! bootstrap_egress_proxy "$proxy_cn" "$proxy_script"; then
+      rollback_egress_setup "$cn" "$proxy_cn" "$net_cn"
+      die "failed to initialize egress proxy inside '$proxy_cn'"
+    fi
+
+    extra_flags+=(
+      -e "HTTP_PROXY=http://${proxy_cn}:8080"
+      -e "HTTPS_PROXY=http://${proxy_cn}:8080"
+      -e "http_proxy=http://${proxy_cn}:8080"
+      -e "https_proxy=http://${proxy_cn}:8080"
+      -e "NO_PROXY=localhost,127.0.0.1,::1,${proxy_cn}"
+      -e "no_proxy=localhost,127.0.0.1,::1,${proxy_cn}"
+    )
+
+    if (( ${#EGRESS_SEC_HOSTS[@]} > 0 )); then
+      extra_flags+=(-e "ZBX_SECRET_GATEWAY=http://${proxy_cn}:8081")
+      local -a seen_wenvs=()
+      local wenv existing dup
+      for wenv in ${EGRESS_SEC_WORKLOAD_ENVS[@]+"${EGRESS_SEC_WORKLOAD_ENVS[@]}"}; do
+        dup=0
+        for existing in ${seen_wenvs[@]+"${seen_wenvs[@]}"}; do
+          if [[ "$existing" == "$wenv" ]]; then
+            dup=1
+            break
+          fi
+        done
+        if (( ! dup )); then
+          seen_wenvs+=("$wenv")
+          extra_flags+=(-e "${wenv}=${PROXY_PLACEHOLDER}")
+        fi
+      done
+    fi
   fi
 
   # Strict isolation invariants:
@@ -1334,7 +1952,7 @@ do_up() {
   if ! run_engine_quiet run -d \
     --name "$cn" \
     --hostname "$name" \
-    --network "$network" \
+    --network "$workload_network" \
     --memory "$memory" \
     --cpus "$cpus" \
     --cap-drop=ALL \
@@ -1342,6 +1960,7 @@ do_up() {
     --pids-limit=512 \
     --label "zbx=true" \
     --label "zbx.name=$name" \
+    --label "zbx.role=workload" \
     --label "zbx.spec-hash=$want_hash" \
     --label "zbx.spec.image=$image" \
     --label "zbx.spec.memory=$memory" \
@@ -1354,14 +1973,19 @@ do_up() {
     ${PORT_FLAGS[@]+"${PORT_FLAGS[@]}"} \
     "$image" \
     sleep infinity; then
-    # Avoid leaving a half-created container behind if starting the proxy failed
-    if (( ! DRY_RUN )) && container_exists "$name" && ! container_running "$name"; then
+    if (( egress_enabled )); then
+      rollback_egress_setup "$cn" "$proxy_cn" "$net_cn"
+    elif (( ! DRY_RUN )) && container_exists "$name" && ! container_running "$name"; then
       "$ENGINE_BIN" rm -f "$cn" >/dev/null 2>&1 || true
     fi
     exit 1
   fi
 
-  echo "zbx: ready: $name ($cn, image=$image, mem=$memory, cpus=$cpus, ro=$readonly_fs, net=$network)"
+  if (( egress_enabled )); then
+    echo "zbx: ready: $name ($cn, image=$image, mem=$memory, cpus=$cpus, ro=$readonly_fs, net=$workload_network, proxy=$proxy_cn)"
+  else
+    echo "zbx: ready: $name ($cn, image=$image, mem=$memory, cpus=$cpus, ro=$readonly_fs, net=$workload_network)"
+  fi
 }
 
 build_clean_script() {
@@ -2042,6 +2666,201 @@ cmd_shell() {
   exec "$ENGINE_BIN" exec -it -w "$dir" "$cn" bash -l
 }
 
+format_egress_log() {
+  local name="$1"
+  local proxy_cn="$2"
+  local blocked_only="$3"
+  local tail_n="$4"
+  local raw_log="$5"
+
+  local pfile="${PROF_SOURCE_FILE:-$DEFAULT_CONFIG_DIR/repos/${name}.env}"
+  echo "=== egress log: $name ($proxy_cn) ==="
+
+  local formatted
+  formatted="$(printf '%s\n' "$raw_log" | awk -v blocked_only="$blocked_only" -v tail_n="${tail_n:-0}" '
+    function json_str(line, key,    pat, s, i, c, out) {
+      pat = "\"" key "\"[[:space:]]*:[[:space:]]*\""
+      if (!match(line, pat)) return ""
+      s = substr(line, RSTART + RLENGTH)
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\") {
+          i++
+          out = out substr(s, i, 1)
+        } else if (c == "\"") {
+          break
+        } else {
+          out = out c
+        }
+      }
+      return out
+    }
+    function json_num(line, key,    pat, s) {
+      pat = "\"" key "\"[[:space:]]*:[[:space:]]*[0-9]+"
+      if (!match(line, pat)) return ""
+      s = substr(line, RSTART, RLENGTH)
+      sub(/^[^0-9]*/, "", s)
+      return s
+    }
+    NF == 0 { next }
+    {
+      ts = json_str($0, "ts")
+      action = json_str($0, "action")
+      method = json_str($0, "method")
+      host = json_str($0, "host")
+      port = json_num($0, "port")
+      reason = json_str($0, "reason")
+      if (action == "") next
+      if (blocked_only == 1 && action != "blocked") next
+      hp = (port != "" && port != "0") ? (host ":" port) : host
+      count++
+      rows[count] = sprintf("%-20s  %-7s  %-7s  %-30s  %s", ts, action, method, hp, reason)
+    }
+    END {
+      if (count == 0) exit 0
+      printf "%-20s  %-7s  %-7s  %-30s  %s\n", "TIMESTAMP", "ACTION", "METHOD", "HOST:PORT", "REASON"
+      start = 1
+      if (tail_n > 0 && count > tail_n) {
+        start = count - tail_n + 1
+      }
+      for (i = start; i <= count; i++) {
+        print rows[i]
+      }
+    }
+  ')"
+
+  if [[ -z "$formatted" ]]; then
+    if (( blocked_only )); then
+      echo "No blocked egress requests logged for '$name'."
+    else
+      echo "No egress requests logged for '$name'."
+    fi
+  else
+    printf '%s\n' "$formatted"
+  fi
+
+  local uniq_blocked
+  uniq_blocked="$(printf '%s\n' "$raw_log" | awk '
+    function json_str(line, key,    pat, s, i, c, out) {
+      pat = "\"" key "\"[[:space:]]*:[[:space:]]*\""
+      if (!match(line, pat)) return ""
+      s = substr(line, RSTART + RLENGTH)
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\") {
+          i++
+          out = out substr(s, i, 1)
+        } else if (c == "\"") {
+          break
+        } else {
+          out = out c
+        }
+      }
+      return out
+    }
+    NF == 0 { next }
+    {
+      action = json_str($0, "action")
+      host = json_str($0, "host")
+      if (action == "blocked" && host != "") {
+        print host
+      }
+    }
+  ' | LC_ALL=C sort -u)"
+
+  if [[ -n "$uniq_blocked" ]]; then
+    echo ""
+    echo "Blocked hosts (unique):"
+    local bh suggested_add=""
+    while IFS= read -r bh; do
+      [[ -n "$bh" ]] || continue
+      echo "  $bh"
+      suggested_add+="${suggested_add:+ }$bh"
+    done <<< "$uniq_blocked"
+    echo ""
+    echo "To allow host(s), add them to ALLOW_HOSTS in $pfile and recreate the box:"
+    if [[ -n "$PROF_ALLOW_HOSTS" ]]; then
+      echo "  ALLOW_HOSTS=\"${PROF_ALLOW_HOSTS} ${suggested_add}\""
+    else
+      echo "  ALLOW_HOSTS=\"${suggested_add}\""
+    fi
+    echo "  zbx down --name $name && zbx up --name $name"
+  fi
+}
+
+cmd_egress() {
+  local name=""
+  local explicit_name=0
+  local blocked_only=1
+  local tail_n=""
+  local clear_log=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="${2:-}"; explicit_name=1; shift 2 ;;
+      --blocked-only) blocked_only=1; shift ;;
+      --all) blocked_only=0; shift ;;
+      --tail) tail_n="${2:-}"; shift 2 ;;
+      --clear) clear_log=1; shift ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for egress: $1" ;;
+    esac
+  done
+
+  if [[ -n "$tail_n" ]]; then
+    local tre='^[1-9][0-9]*$'
+    [[ "$tail_n" =~ $tre ]] || die "invalid --tail value (expected positive integer): $tail_n"
+  fi
+
+  local root
+  root="$(default_repo_root)"
+  if (( ! explicit_name )); then
+    name="$(default_name_for_repo "$root")"
+  fi
+  validate_name "$name"
+  load_profile_for_box "$name" "$root" "$explicit_name"
+
+  if [[ "$(peek_engine_kind)" == "tart" ]]; then
+    die "tart engine does not support ALLOW_HOSTS / SECRET_HEADERS egress proxy yet"
+  fi
+
+  local proxy_cn
+  proxy_cn="$(proxy_cname "$name")"
+
+  ensure_machine
+  if (( ! DRY_RUN )); then
+    init_engine
+    if ! raw_container_exists "$proxy_cn"; then
+      die "no egress proxy sidecar found for box '$name' (configure ALLOW_HOSTS in ${PROF_SOURCE_FILE:-$DEFAULT_CONFIG_DIR/repos/${name}.env} and run: zbx up --name $name)"
+    fi
+    if ! raw_container_running "$proxy_cn"; then
+      die "egress proxy sidecar '$proxy_cn' is not running (run: zbx up --name $name)"
+    fi
+  fi
+
+  if (( clear_log )); then
+    if (( DRY_RUN )); then
+      run_engine exec "$proxy_cn" sh -c ': > /run/zbx/egress.log'
+      return 0
+    fi
+    run_engine_quiet exec "$proxy_cn" sh -c ': > /run/zbx/egress.log'
+    echo "zbx: cleared egress log for $name ($proxy_cn)"
+    return 0
+  fi
+
+  if (( DRY_RUN )); then
+    run_engine exec "$proxy_cn" sh -c 'cat /run/zbx/egress.log 2>/dev/null || true'
+    return 0
+  fi
+
+  local raw_log
+  raw_log="$("$ENGINE_BIN" exec "$proxy_cn" sh -c 'cat /run/zbx/egress.log 2>/dev/null || true')"
+  format_egress_log "$name" "$proxy_cn" "$blocked_only" "$tail_n" "$raw_log"
+}
+
 cmd_status() {
   local name=""
   while [[ $# -gt 0 ]]; do
@@ -2069,7 +2888,7 @@ cmd_status() {
     return 0
   fi
   if [[ -n "$name" ]]; then
-    "$ENGINE_BIN" ps -a --filter "name=^$(cname "$name")\$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
+    "$ENGINE_BIN" ps -a --filter "label=zbx.name=$name" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
     return 0
   fi
   if [[ "$ENGINE_KIND" == "podman" ]]; then
@@ -2205,6 +3024,7 @@ main() {
     pull)    cmd_pull "$@" ;;
     exec)    cmd_exec "$@" ;;
     shell)   cmd_shell "$@" ;;
+    egress)  cmd_egress "$@" ;;
     status)  cmd_status "$@" ;;
     down)    cmd_down "$@" ;;
     images)  cmd_images "$@" ;;
