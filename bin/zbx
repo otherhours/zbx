@@ -7,6 +7,9 @@ set -euo pipefail
 
 ZBX_VERSION="0.1.0"
 CONTAINER_PREFIX="zbx-"
+PROXY_PREFIX="zbx-proxy-"
+NET_PREFIX="zbx-net-"
+PROXY_PLACEHOLDER="zbx-proxy-placeholder"
 DEFAULT_CONFIG_DIR="${ZBX_CONFIG_DIR:-$HOME/.config/zbx}"
 DEFAULT_DEST="/work"
 DEFAULT_TART_DEST="~/work"
@@ -30,24 +33,33 @@ SCRIPT_DIR="$(resolve_script_dir)"
 REPO_SHARE_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd)"
 
 DRY_RUN=0
+NOTIFY=0
+if [[ "${ZBX_NOTIFY:-}" == "1" || "${ZBX_NOTIFY:-}" == "true" ]]; then
+  NOTIFY=1
+fi
+RECREATE=0
+SPEC_EGRESS_CANONICAL="${SPEC_EGRESS_CANONICAL:-}"
 
 usage() {
   cat <<'EOF'
 zbx — zero-mount box (Podman, Docker, or Tart)
 
 Usage:
-  zbx dev     [--dirty] [--force-install] [--name <n>] [--dry-run] [-- <args...>]
-  zbx test    [--dirty] [--force-install] [--name <n>] [--dry-run] [-- <args...>]
-  zbx check   [--dirty] [--force-install] [--name <n>] [--dry-run] [-- <args...>]
-  zbx build   [--dirty] [--force-install] [--name <n>] [--dry-run] [-- <args...>]
-  zbx install [--dirty] [--force]         [--name <n>] [--dry-run]
+  zbx dev     [--dirty] [--force-install] [--recreate] [--name <n>] [--notify] [--dry-run] [-- <args...>]
+  zbx test    [--dirty] [--force-install] [--recreate] [--name <n>] [--notify] [--dry-run] [-- <args...>]
+  zbx check   [--dirty] [--force-install] [--recreate] [--name <n>] [--notify] [--dry-run] [-- <args...>]
+  zbx build   [--dirty] [--force-install] [--recreate] [--name <n>] [--notify] [--dry-run] [-- <args...>]
+  zbx install [--dirty] [--force]         [--recreate] [--name <n>] [--notify] [--dry-run]
   zbx up      [--name <n>] [--image <img>] [-p local[:remote]]... [--network bridge|none]
-              [--memory 4g] [--cpus 4] [--ro] [--dry-run]
+              [--memory 4g] [--cpus 4] [--ro] [--recreate] [--notify] [--dry-run]
   zbx sync    [--name <n>] [--repo <path>] [--dest /work] [--include-dist] [--dirty]
               [--keep-deps] [--preserve <relpath>]... [--dry-run]
   zbx pull    [--name <n>] [--dir <guest-dir>] [--dry-run] <remote-path> [local-path]
+  zbx diff    [--name <n>] [--repo <path>] [--dest <guest-dir>] [--stat] [--out <file>]
+              [--include-dist] [--dry-run]
   zbx exec    [--name <n>] [--dir /work] [--dry-run] [--] <command...>
   zbx shell   [--name <n>] [--dir /work] [--dry-run]
+  zbx egress  [--name <n>] [--blocked-only] [--all] [--tail <n>] [--clear] [--dry-run]
   zbx status  [--name <n>]
   zbx down    [--name <n>] [--dry-run]
   zbx images  build [base|js|vp|all] [--dry-run]
@@ -60,14 +72,18 @@ Profiles (host-side only, never read from inside repos):
 
 Supported profile keys:
   ENGINE, IMAGE, MEMORY, CPUS, NETWORK, PORTS, READONLY, DEST, TOOL,
-  INSTALL_CMD, DEV_CMD, TEST_CMD, CHECK_CMD, BUILD_CMD, PRESERVE
+  INSTALL_CMD, DEV_CMD, TEST_CMD, CHECK_CMD, BUILD_CMD, PRESERVE,
+  ALLOW_HOSTS, SECRET_HEADERS
 
 Environment:
   ZBX_ENGINE      podman, docker, tart, or path to binary (auto-detects podman then docker)
   ZBX_CONFIG_DIR  config directory (default: ~/.config/zbx)
+  ZBX_CACHE_DIR   cache directory (default: ~/.cache/zbx)
   ZBX_MEMORY      default memory limit (default: 4g)
   ZBX_CPUS        default cpu limit (default: 4)
+  ZBX_PROXY_IMAGE sidecar image for ALLOW_HOSTS proxy (default: localhost/dev-base:latest)
   ZBX_TART_BOOT_TIMEOUT  seconds to wait for Tart guest agent on boot (default: 120)
+  ZBX_NOTIFY      send macOS desktop notifications on build/install/Tart boot (1 or true; off by default)
 EOF
 }
 
@@ -207,11 +223,25 @@ quote_arg() {
   if [[ "$a" =~ ^[a-zA-Z0-9._:/@=+-]+$ ]]; then
     printf '%s' "$a"
   else
-    # sed avoids Bash 3.2's broken backslash-escaping of single quotes in ${var//...}
-    local esc
-    esc="$(printf '%s' "$a" | sed "s/'/'\\\\''/g")"
+    # sed avoids Bash 3.2's broken backslash-escaping of single quotes in ${var//...}.
+    # Trailing sentinel 'x' preserves trailing newlines inside $a.
+    local esc_x esc
+    esc_x="$(printf '%sx' "$a" | sed "s/'/'\\\\''/g")"
+    esc="${esc_x%x}"
     printf "'%s'" "$esc"
   fi
+}
+
+require_opt_arg() {
+  (( $# >= 2 )) || die "missing value for $1"
+}
+
+hint_name_flag() {
+  local name="$1"
+  if [[ -n "${PROF_LOADED_NAME:-}" && "$PROF_LOADED_NAME" != "$name" ]]; then
+    return 0
+  fi
+  printf ' --name %s' "$name"
 }
 
 print_cmd() {
@@ -221,6 +251,25 @@ print_cmd() {
     out+="$(quote_arg "$arg") "
   done
   printf '+ %s\n' "${out% }"
+}
+
+notify_send() {
+  (( NOTIFY )) || return 0
+  local title="${1:-zbx}"
+  local message="${2:-}"
+  local -a osa_args=(
+    -e 'on run argv'
+    -e 'display notification (item 2 of argv) with title (item 1 of argv)'
+    -e 'end run'
+    -- "$title" "$message"
+  )
+  if (( DRY_RUN )); then
+    print_cmd osascript "${osa_args[@]}"
+    return 0
+  fi
+  if command -v osascript >/dev/null 2>&1; then
+    osascript "${osa_args[@]}" >/dev/null 2>&1 || true
+  fi
 }
 
 run_engine() {
@@ -241,15 +290,20 @@ run_engine_quiet() {
   "$ENGINE_BIN" "$@" >/dev/null
 }
 
+is_valid_name() {
+  local name="${1:-}"
+  [[ -n "$name" && "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,48}$ ]]
+}
+
 validate_name() {
   local name="${1:-}"
   [[ -n "$name" ]] || die "missing box name"
-  [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,48}$ ]] || die "invalid box name: $name"
+  is_valid_name "$name" || die "invalid box name: $name"
 }
 
 validate_port() {
   local port="${1:-}"
-  [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 )) || die "invalid port: $port"
+  [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die "invalid port: $port"
 }
 
 validate_dest() {
@@ -305,10 +359,10 @@ mem_to_mb() {
     die "invalid memory limit: $mem"
   fi
   case "$unit" in
-    g|G) mb=$(( num * 1024 )) ;;
-    m|M) mb="$num" ;;
-    k|K) mb=$(( num / 1024 )) ;;
-    b|B|"") mb=$(( num / 1048576 )) ;;
+    g|G) mb=$(( 10#$num * 1024 )) ;;
+    m|M) mb=$(( 10#$num )) ;;
+    k|K) mb=$(( 10#$num / 1024 )) ;;
+    b|B|"") mb=$(( 10#$num / 1048576 )) ;;
   esac
   (( mb >= 1 )) || die "memory limit too small for Tart VM (minimum 1m): $mem"
   printf '%s\n' "$mb"
@@ -326,6 +380,35 @@ validate_relpath() {
   [[ "$p" != /* ]] || die "preserve path must be relative: $p"
   [[ "$p" != *".."* ]] || die "preserve path must not contain '..': $p"
   [[ "$p" =~ ^[a-zA-Z0-9._/-]+$ ]] || die "invalid characters in preserve path: $p"
+}
+
+normalize_relpath() {
+  local p="$1"
+  validate_relpath "$p"
+  while [[ "$p" == ./* ]]; do
+    p="${p#./}"
+  done
+  while [[ "$p" == */ ]]; do
+    p="${p%/}"
+  done
+  [[ -n "$p" && "$p" != "." ]] || die "invalid preserve path: $1"
+  printf '%s\n' "$p"
+}
+
+validate_out_path() {
+  local p="${1:-}"
+  [[ -n "$p" ]] || die "empty output path"
+  [[ "$p" != -* ]] || die "output path must not start with '-': $p"
+  case "$p" in
+    *\\*) die "invalid backslash in output path: $p" ;;
+  esac
+  case "/$p/" in
+    */../*) die "output path must not contain '..': $p" ;;
+  esac
+  [[ "$p" != "." && "$p" != */. ]] || die "output path must be a file, not a directory: $p"
+  [[ "$p" != */ ]] || die "output path must be a file, not a directory: $p"
+  [[ ! -L "$p" ]] || die "output path must not be a symlink: $p"
+  [[ ! -d "$p" ]] || die "output path must not be a directory: $p"
 }
 
 validate_memory() {
@@ -356,6 +439,426 @@ cname() {
   printf '%s%s' "$CONTAINER_PREFIX" "$1"
 }
 
+proxy_cname() {
+  printf '%s%s' "$PROXY_PREFIX" "$1"
+}
+
+net_cname() {
+  printf '%s%s' "$NET_PREFIX" "$1"
+}
+
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+file_mode_octal() {
+  local f="$1"
+  if stat -L -f '%Lp' "$f" >/dev/null 2>&1; then
+    stat -L -f '%Lp' "$f"
+  elif stat -L -c '%a' "$f" >/dev/null 2>&1; then
+    stat -L -c '%a' "$f"
+  else
+    printf '000\n'
+  fi
+}
+
+is_valid_exact_host() {
+  local host="${1:-}"
+  [[ -n "$host" ]] || return 1
+  (( ${#host} <= 253 )) || return 1
+  local re='^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*$'
+  [[ "$host" =~ $re ]] || return 1
+  # Reject raw IPv4 literals or all-numeric final TLD labels (e.g. 127.0.0.1, foo.0.1)
+  local final_label="${host##*.}"
+  local digits_re='^[0-9]+$'
+  [[ ! "$final_label" =~ $digits_re ]] || return 1
+  # Enforce RFC 1035 max DNS label length of 63 characters
+  local rem="$host" lbl
+  while true; do
+    if [[ "$rem" == *.* ]]; then
+      lbl="${rem%%.*}"
+      rem="${rem#*.}"
+    else
+      lbl="$rem"
+      rem=""
+    fi
+    (( ${#lbl} >= 1 && ${#lbl} <= 63 )) || return 1
+    [[ -n "$rem" ]] || break
+  done
+  return 0
+}
+
+validate_exact_host() {
+  local host="${1:-}"
+  local ctx="${2:-hostname}"
+  [[ -n "$host" ]] || die "empty host in $ctx"
+  is_valid_exact_host "$host" || die "invalid hostname in $ctx: $host"
+}
+
+validate_allow_host() {
+  local tok="${1:-}"
+  [[ -n "$tok" ]] || die "empty entry in ALLOW_HOSTS"
+  (( ${#tok} <= 253 )) || die "ALLOW_HOSTS entry too long: $tok"
+  if [[ "$tok" == "*."* ]]; then
+    local rest="${tok#\*.}"
+    [[ "$rest" == *.* ]] || die "invalid wildcard in ALLOW_HOSTS (require at least two labels after '*.', e.g. *.example.com): $tok"
+    is_valid_exact_host "$rest" || die "invalid wildcard in ALLOW_HOSTS (require at least two labels after '*.', e.g. *.example.com): $tok"
+  else
+    [[ "$tok" != *"*"* ]] || die "invalid wildcard in ALLOW_HOSTS: $tok"
+    validate_exact_host "$tok" "ALLOW_HOSTS"
+  fi
+}
+
+validate_header_name() {
+  local h="${1:-}"
+  local hre='^[A-Za-z0-9-]+$'
+  [[ "$h" =~ $hre ]] || die "invalid header name in SECRET_HEADERS: $h"
+  local h_lc
+  h_lc="$(to_lower "$h")"
+  case "$h_lc" in
+    host|connection|content-length|transfer-encoding|proxy-authorization|proxy-connection|upgrade|te|keep-alive|trailer)
+      die "forbidden hop-by-hop/reserved header in SECRET_HEADERS: $h"
+      ;;
+  esac
+}
+
+validate_env_var_name() {
+  local v="${1:-}"
+  local ctx="${2:-SECRET_HEADERS}"
+  local vre='^[A-Za-z_][A-Za-z0-9_]*$'
+  [[ "$v" =~ $vre ]] || die "invalid env var name in $ctx: $v"
+}
+
+validate_workload_env_var_name() {
+  local v="${1:-}"
+  validate_env_var_name "$v" "SECRET_HEADERS workload-env"
+  case "$v" in
+    HTTP_PROXY|HTTPS_PROXY|http_proxy|https_proxy|NO_PROXY|no_proxy|ZBX_SECRET_GATEWAY|PATH|HOME|USER|SHELL|TERM)
+      die "reserved workload env var name not allowed in SECRET_HEADERS: $v"
+      ;;
+  esac
+}
+
+validate_secret_file_path() {
+  local p="${1:-}"
+  [[ -n "$p" ]] || die "empty file path in SECRET_HEADERS"
+  [[ "$p" != *".."* ]] || die "SECRET_HEADERS file path must not contain '..': $p"
+  if printf '%s' "$p" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    die "SECRET_HEADERS file path contains control characters: $p"
+  fi
+}
+
+# Parsed egress configuration (Bash 3.2 parallel arrays; never uses declare -A).
+EGRESS_ALLOW_HOSTS=()
+EGRESS_SEC_HOSTS=()
+EGRESS_SEC_HEADERS=()
+EGRESS_SEC_SOURCES=()
+EGRESS_SEC_IS_BEARER=()
+EGRESS_SEC_KINDS=()
+EGRESS_SEC_TARGETS=()
+EGRESS_SEC_WORKLOAD_ENVS=()
+EGRESS_SEC_VALUES=()
+
+reset_egress_state() {
+  EGRESS_ALLOW_HOSTS=()
+  EGRESS_SEC_HOSTS=()
+  EGRESS_SEC_HEADERS=()
+  EGRESS_SEC_SOURCES=()
+  EGRESS_SEC_IS_BEARER=()
+  EGRESS_SEC_KINDS=()
+  EGRESS_SEC_TARGETS=()
+  EGRESS_SEC_WORKLOAD_ENVS=()
+  EGRESS_SEC_VALUES=()
+}
+
+host_matches_allow_hosts() {
+  local host_lc="$1"
+  local pat suffix
+  for pat in ${EGRESS_ALLOW_HOSTS[@]+"${EGRESS_ALLOW_HOSTS[@]}"}; do
+    if [[ "$pat" == "*."* ]]; then
+      suffix="${pat#\*}"
+      if [[ "$host_lc" == *"$suffix" && "${#host_lc}" -gt "${#suffix}" ]]; then
+        return 0
+      fi
+    elif [[ "$pat" == "$host_lc" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+parse_egress_config() {
+  local allow_str="${1:-}"
+  local secret_str="${2:-}"
+  reset_egress_state
+
+  local -a allow_tokens=()
+  if [[ -n "$allow_str" ]]; then
+    read -r -a allow_tokens <<< "$allow_str"
+  fi
+
+  local tok tok_lc existing dup
+  for tok in ${allow_tokens[@]+"${allow_tokens[@]}"}; do
+    validate_allow_host "$tok"
+    tok_lc="$(to_lower "$tok")"
+    dup=0
+    for existing in ${EGRESS_ALLOW_HOSTS[@]+"${EGRESS_ALLOW_HOSTS[@]}"}; do
+      if [[ "$existing" == "$tok_lc" ]]; then
+        dup=1
+        break
+      fi
+    done
+    (( dup )) || EGRESS_ALLOW_HOSTS+=("$tok_lc")
+  done
+
+  local -a sec_tokens=()
+  if [[ -n "$secret_str" ]]; then
+    read -r -a sec_tokens <<< "$secret_str"
+  fi
+
+  local rule pipes n_pipes host host_lc rest header header_lc source workload_env
+  local src_rest is_bearer kind target i prev_h_lc
+  for rule in ${sec_tokens[@]+"${sec_tokens[@]}"}; do
+    (( ${#EGRESS_ALLOW_HOSTS[@]} > 0 )) || die "SECRET_HEADERS requires ALLOW_HOSTS to allow target host (rule: $rule)"
+
+    pipes="${rule//[^|]/}"
+    n_pipes="${#pipes}"
+    (( n_pipes == 2 || n_pipes == 3 )) || die "invalid SECRET_HEADERS rule (expected <host>|<header-name>|<source>[|<workload-env>]): $rule"
+
+    host="${rule%%|*}"
+    rest="${rule#*|}"
+    header="${rest%%|*}"
+    rest="${rest#*|}"
+    workload_env=""
+    if (( n_pipes == 3 )); then
+      source="${rest%%|*}"
+      workload_env="${rest#*|}"
+      [[ -n "$workload_env" ]] || die "empty workload-env in SECRET_HEADERS rule: $rule"
+    else
+      source="$rest"
+    fi
+
+    [[ "$host" != *"*"* ]] || die "SECRET_HEADERS host must be an exact hostname (wildcards forbidden): $host"
+    validate_exact_host "$host" "SECRET_HEADERS"
+    host_lc="$(to_lower "$host")"
+    host_matches_allow_hosts "$host_lc" || die "SECRET_HEADERS host '$host' is not allowed by ALLOW_HOSTS"
+
+    validate_header_name "$header"
+    header_lc="$(to_lower "$header")"
+    for (( i = 0; i < ${#EGRESS_SEC_HOSTS[@]}; i++ )); do
+      prev_h_lc="$(to_lower "${EGRESS_SEC_HEADERS[i]}")"
+      if [[ "${EGRESS_SEC_HOSTS[i]}" == "$host_lc" && "$prev_h_lc" == "$header_lc" ]]; then
+        die "duplicate SECRET_HEADERS rule for host '$host' and header '$header'"
+      fi
+    done
+
+    is_bearer=0
+    src_rest="$source"
+    if [[ "$src_rest" == bearer:* ]]; then
+      is_bearer=1
+      src_rest="${src_rest#bearer:}"
+    fi
+
+    if [[ "$src_rest" == env:* ]]; then
+      kind="env"
+      target="${src_rest#env:}"
+      validate_env_var_name "$target" "SECRET_HEADERS source"
+      if [[ -z "$workload_env" ]]; then
+        workload_env="$target"
+      fi
+      validate_workload_env_var_name "$workload_env"
+    elif [[ "$src_rest" == file:* ]]; then
+      kind="file"
+      target="${src_rest#file:}"
+      validate_secret_file_path "$target"
+      if [[ -z "$workload_env" ]]; then
+        workload_env="ZBX_SECRET_$(printf '%s' "$header" | tr '[:lower:]-' '[:upper:]_')"
+      fi
+      validate_workload_env_var_name "$workload_env"
+    else
+      die "invalid SECRET_HEADERS source '$source' (expected env:<VAR>, bearer:env:<VAR>, file:<path>, or bearer:file:<path>)"
+    fi
+
+    EGRESS_SEC_HOSTS+=("$host_lc")
+    EGRESS_SEC_HEADERS+=("$header")
+    EGRESS_SEC_SOURCES+=("$source")
+    EGRESS_SEC_IS_BEARER+=("$is_bearer")
+    EGRESS_SEC_KINDS+=("$kind")
+    EGRESS_SEC_TARGETS+=("$target")
+    EGRESS_SEC_WORKLOAD_ENVS+=("$workload_env")
+  done
+}
+
+# Canonical non-secret descriptor for spec-hash integration (NEVER reads secret values).
+compute_egress_spec_canonical() {
+  local allow_str="${1-$PROF_ALLOW_HOSTS}"
+  local secret_str="${2-$PROF_SECRET_HEADERS}"
+  [[ -n "$allow_str" || -n "$secret_str" ]] || return 0
+
+  parse_egress_config "$allow_str" "$secret_str"
+
+  local allow_canon=""
+  if (( ${#EGRESS_ALLOW_HOSTS[@]} > 0 )); then
+    allow_canon="$(printf '%s\n' "${EGRESS_ALLOW_HOSTS[@]}" | LC_ALL=C sort -u | paste -sd ',' -)"
+  fi
+
+  local sec_canon=""
+  if (( ${#EGRESS_SEC_HOSTS[@]} > 0 )); then
+    local i
+    sec_canon="$({
+      for (( i = 0; i < ${#EGRESS_SEC_HOSTS[@]}; i++ )); do
+        printf '%s|%s|%s|%s\n' \
+          "${EGRESS_SEC_HOSTS[i]}" \
+          "$(to_lower "${EGRESS_SEC_HEADERS[i]}")" \
+          "${EGRESS_SEC_SOURCES[i]}" \
+          "${EGRESS_SEC_WORKLOAD_ENVS[i]}"
+      done
+    } | LC_ALL=C sort -u | paste -sd ',' -)"
+  fi
+
+  printf 'allow_hosts=%s;secret_headers=%s\n' "$allow_canon" "$sec_canon"
+}
+
+resolve_egress_secrets() {
+  EGRESS_SEC_VALUES=()
+  local i host header kind target is_bearer val fpath mode_oct mode_val raw_x
+  for (( i = 0; i < ${#EGRESS_SEC_HOSTS[@]}; i++ )); do
+    host="${EGRESS_SEC_HOSTS[i]}"
+    header="${EGRESS_SEC_HEADERS[i]}"
+    kind="${EGRESS_SEC_KINDS[i]}"
+    target="${EGRESS_SEC_TARGETS[i]}"
+    is_bearer="${EGRESS_SEC_IS_BEARER[i]}"
+
+    if [[ "$kind" == "env" ]]; then
+      # Read strictly from exported process environment (never local/internal zbx vars).
+      # Trailing sentinel preserves any trailing newlines for validation.
+      if raw_x="$(printenv "$target" 2>/dev/null; printf 'x')"; then
+        val="${raw_x%x}"
+        val="${val%$'\n'}"
+      else
+        val=""
+      fi
+      [[ -n "$val" ]] || die "SECRET_HEADERS host env var '$target' is unset or empty (for host $host)"
+    else
+      fpath="$target"
+      if [[ "$fpath" == "~/"* ]]; then
+        fpath="${HOME}/${fpath#\~/}"
+      fi
+      [[ -f "$fpath" && -r "$fpath" ]] || die "SECRET_HEADERS secret file not found or not readable regular file: $fpath"
+      mode_oct="$(file_mode_octal "$fpath")"
+      if [[ "$mode_oct" =~ ^[0-7]+$ ]]; then
+        mode_val=$(( 8#$mode_oct ))
+        if (( (mode_val & 8#044) != 0 )); then
+          warn "secret file '$fpath' is group/world-readable (mode $mode_oct); consider: chmod 600 $fpath"
+        fi
+      fi
+      # Sentinel preserves trailing newlines so we strip at most one trailing LF/CRLF.
+      raw_x="$(cat "$fpath"; printf 'x')"
+      val="${raw_x%x}"
+      if [[ "$val" == *$'\r\n' ]]; then
+        val="${val%$'\r\n'}"
+      elif [[ "$val" == *$'\n' ]]; then
+        val="${val%$'\n'}"
+      fi
+      [[ -n "$val" ]] || die "SECRET_HEADERS secret file is empty: $fpath"
+    fi
+
+    # Reject any ASCII control character (0x00-0x1f, 0x7f) in HTTP header secret values
+    # using Bash builtins only (never puts secrets on external argv/ps).
+    local ci clen="${#val}" cch ccode
+    for (( ci = 0; ci < clen; ci++ )); do
+      cch="${val:ci:1}"
+      LC_ALL=C printf -v ccode '%d' "'$cch"
+      if (( ccode < 32 || ccode == 127 )); then
+        die "SECRET_HEADERS value for host '$host' header '$header' must not contain control characters"
+      fi
+    done
+
+    if (( is_bearer )); then
+      val="Bearer ${val}"
+    fi
+    EGRESS_SEC_VALUES+=("$val")
+  done
+}
+
+# Pure-Bash JSON string encoder (shell builtins only — never puts secrets in argv/ps).
+print_json_string() {
+  local s="$1"
+  local i len="${#s}" ch code
+  printf '"'
+  for (( i = 0; i < len; i++ )); do
+    ch="${s:i:1}"
+    case "$ch" in
+      '"')  printf '\\"' ;;
+      '\')  printf '\\\\' ;;
+      $'\t') printf '\\t' ;;
+      $'\r') printf '\\r' ;;
+      $'\n') printf '\\n' ;;
+      $'\b') printf '\\b' ;;
+      $'\f') printf '\\f' ;;
+      *)
+        LC_ALL=C printf -v code '%d' "'$ch"
+        if (( code >= 0 && code < 32 )); then
+          printf '\\u%04x' "$code"
+        else
+          printf '%s' "$ch"
+        fi
+        ;;
+    esac
+  done
+  printf '"'
+}
+
+# Build proxy config JSON to stdout using Bash builtins only (safe to pipe into exec -i).
+emit_egress_config_json() {
+  local i j
+  printf '{"allow_hosts":['
+  for (( i = 0; i < ${#EGRESS_ALLOW_HOSTS[@]}; i++ )); do
+    (( i > 0 )) && printf ','
+    print_json_string "${EGRESS_ALLOW_HOSTS[i]}"
+  done
+  printf '],"secret_headers":{'
+
+  local -a uniq_hosts=()
+  local h existing dup
+  for (( i = 0; i < ${#EGRESS_SEC_HOSTS[@]}; i++ )); do
+    h="${EGRESS_SEC_HOSTS[i]}"
+    dup=0
+    for existing in ${uniq_hosts[@]+"${uniq_hosts[@]}"}; do
+      if [[ "$existing" == "$h" ]]; then
+        dup=1
+        break
+      fi
+    done
+    (( dup )) || uniq_hosts+=("$h")
+  done
+
+  local first_rule
+  for (( i = 0; i < ${#uniq_hosts[@]}; i++ )); do
+    (( i > 0 )) && printf ','
+    h="${uniq_hosts[i]}"
+    print_json_string "$h"
+    printf ':['
+    first_rule=1
+    for (( j = 0; j < ${#EGRESS_SEC_HOSTS[@]}; j++ )); do
+      if [[ "${EGRESS_SEC_HOSTS[j]}" == "$h" ]]; then
+        (( first_rule )) || printf ','
+        first_rule=0
+        printf '{"header":'
+        print_json_string "${EGRESS_SEC_HEADERS[j]}"
+        printf ',"value":'
+        print_json_string "${EGRESS_SEC_VALUES[j]}"
+        printf '}'
+      fi
+    done
+    printf ']'
+  done
+
+  printf '},"placeholder":'
+  print_json_string "$PROXY_PLACEHOLDER"
+  printf ',"log_path":"/run/zbx/egress.log"}\n'
+}
+
 default_repo_root() {
   if git rev-parse --show-toplevel >/dev/null 2>&1; then
     git rev-parse --show-toplevel
@@ -374,8 +877,71 @@ default_name_for_repo() {
   printf '%.48s' "$base"
 }
 
+common_repo_name_for_repo() {
+  local root="${1:-}"
+  [[ -n "$root" && -d "$root" ]] || return 1
+
+  # Linked git worktrees always have a .git file (never a .git directory).
+  # Requiring bidirectional ownership verification prevents an untrusted repo
+  # with a forged `.git` file (`gitdir: /path/to/victim/.git`) from hijacking
+  # another repository's profile, ports, ALLOW_HOSTS, or SECRET_HEADERS.
+  [[ -f "$root/.git" ]] || return 1
+
+  local abs_root git_dir common_dir
+  abs_root="$(cd -P "$root" 2>/dev/null && pwd)" || return 1
+
+  git_dir="$(git -C "$root" -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse --git-dir 2>/dev/null)" || return 1
+  common_dir="$(git -C "$root" -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse --git-common-dir 2>/dev/null)" || return 1
+  [[ -n "$git_dir" && -n "$common_dir" ]] || return 1
+
+  if [[ "$git_dir" != /* ]]; then
+    git_dir="${abs_root%/}/${git_dir}"
+  fi
+  if [[ "$common_dir" != /* ]]; then
+    common_dir="${abs_root%/}/${common_dir}"
+  fi
+  git_dir="$(cd -P "$git_dir" 2>/dev/null && pwd)" || return 1
+  common_dir="$(cd -P "$common_dir" 2>/dev/null && pwd)" || return 1
+
+  # The worktree's gitdir must live strictly inside <common_dir>/worktrees/<entry>.
+  [[ "$git_dir" == "${common_dir%/}/worktrees/"* ]] || return 1
+
+  # Bidirectional check: <common_dir>/worktrees/<entry>/gitdir must point back
+  # to this exact checkout's .git file.
+  local backlink_file="${git_dir}/gitdir"
+  [[ -f "$backlink_file" ]] || return 1
+  local back_raw=""
+  IFS= read -r back_raw < "$backlink_file" || [[ -n "$back_raw" ]] || return 1
+  [[ -n "$back_raw" ]] || return 1
+  if [[ "$back_raw" != /* ]]; then
+    back_raw="${git_dir%/}/${back_raw}"
+  fi
+  local back_parent back_base
+  back_parent="$(cd -P "$(dirname "$back_raw")" 2>/dev/null && pwd)" || return 1
+  back_base="$(basename "$back_raw")"
+  [[ "${back_parent%/}/${back_base}" == "${abs_root%/}/.git" ]] || return 1
+
+  local common_base target
+  common_base="$(basename "$common_dir")"
+  if [[ "$common_base" == ".git" ]]; then
+    target="$(dirname "$common_dir")"
+  elif [[ "$common_base" == *.git ]]; then
+    target="${common_dir%.git}"
+  else
+    target="$common_dir"
+  fi
+  [[ -n "$target" && "$target" != "/" ]] || return 1
+
+  local candidate
+  candidate="$(default_name_for_repo "$target")"
+  is_valid_name "$candidate" || return 1
+  printf '%s\n' "$candidate"
+}
+
 # Strict KEY=VALUE parser (never sources files, preventing code execution).
 # Profile values live strictly under $DEFAULT_CONFIG_DIR/repos/<name>.env.
+PROF_SOURCE_FILE=""
+PROF_LOADED_NAME=""
 PROF_ENGINE=""
 PROF_IMAGE=""
 PROF_MEMORY=""
@@ -391,8 +957,12 @@ PROF_TEST_CMD=""
 PROF_CHECK_CMD=""
 PROF_BUILD_CMD=""
 PROF_PRESERVE=""
+PROF_ALLOW_HOSTS=""
+PROF_SECRET_HEADERS=""
 
 reset_profile() {
+  PROF_SOURCE_FILE=""
+  PROF_LOADED_NAME=""
   PROF_ENGINE=""
   PROF_IMAGE=""
   PROF_MEMORY=""
@@ -408,6 +978,8 @@ reset_profile() {
   PROF_CHECK_CMD=""
   PROF_BUILD_CMD=""
   PROF_PRESERVE=""
+  PROF_ALLOW_HOSTS=""
+  PROF_SECRET_HEADERS=""
 }
 
 strip_matching_quotes() {
@@ -426,9 +998,12 @@ strip_matching_quotes() {
 
 load_profile() {
   local name="$1"
+  validate_name "$name"
   reset_profile
-  local pfile="$DEFAULT_CONFIG_DIR/repos/${name}.env"
+  local pfile="${PROF_SOURCE_FILE:-$DEFAULT_CONFIG_DIR/repos/${name}.env}"
   [[ -f "$pfile" ]] || return 0
+  PROF_SOURCE_FILE="$pfile"
+  PROF_LOADED_NAME="$name"
 
   local lineno=0
   local raw key val
@@ -459,11 +1034,40 @@ load_profile() {
       DEV_CMD)     PROF_DEV_CMD="$val" ;;
       TEST_CMD)    PROF_TEST_CMD="$val" ;;
       CHECK_CMD)   PROF_CHECK_CMD="$val" ;;
-      BUILD_CMD)   PROF_BUILD_CMD="$val" ;;
-      PRESERVE)    PROF_PRESERVE="$val" ;;
+      BUILD_CMD)      PROF_BUILD_CMD="$val" ;;
+      PRESERVE)       PROF_PRESERVE="$val" ;;
+      ALLOW_HOSTS)    PROF_ALLOW_HOSTS="$val" ;;
+      SECRET_HEADERS) PROF_SECRET_HEADERS="$val" ;;
       *) die "$pfile:$lineno: unknown profile key '$key'" ;;
     esac
   done < "$pfile"
+}
+
+load_profile_for_box() {
+  local name="$1"
+  local root="${2:-}"
+  local explicit_name="${3:-0}"
+
+  validate_name "$name"
+  reset_profile
+
+  local direct_file="$DEFAULT_CONFIG_DIR/repos/${name}.env"
+  if [[ -f "$direct_file" ]]; then
+    load_profile "$name"
+    return 0
+  fi
+
+  if (( explicit_name )); then
+    return 0
+  fi
+
+  local common_name=""
+  if common_name="$(common_repo_name_for_repo "$root")"; then
+    if [[ "$common_name" != "$name" && -f "$DEFAULT_CONFIG_DIR/repos/${common_name}.env" ]]; then
+      load_profile "$common_name"
+      echo "zbx: using main repo profile '${common_name}' for worktree box '${name}'" >&2
+    fi
+  fi
 }
 
 # Read-only toolchain detection from repo files (never executes repo code).
@@ -576,19 +1180,35 @@ ensure_machine() {
   fi
 }
 
-container_exists() {
+raw_container_exists() {
   if (( DRY_RUN )); then
     return 1
   fi
   init_engine
-  local cn
-  cn="$(cname "$1")"
+  local cn="$1"
   if [[ "$ENGINE_KIND" == "docker" ]]; then
     "$ENGINE_BIN" container inspect "$cn" >/dev/null 2>&1
   elif [[ "$ENGINE_KIND" == "tart" ]]; then
     "$ENGINE_BIN" list --source local -q 2>/dev/null | grep -Fxq -- "$cn"
   else
     "$ENGINE_BIN" container exists "$cn" >/dev/null 2>&1
+  fi
+}
+
+container_exists() {
+  raw_container_exists "$(cname "$1")"
+}
+
+network_exists() {
+  if (( DRY_RUN )); then
+    return 1
+  fi
+  init_engine
+  local net="$1"
+  if [[ "$ENGINE_KIND" == "docker" ]]; then
+    "$ENGINE_BIN" network inspect "$net" >/dev/null 2>&1
+  else
+    "$ENGINE_BIN" network exists "$net" >/dev/null 2>&1
   fi
 }
 
@@ -601,13 +1221,12 @@ image_exists() {
   fi
 }
 
-container_running() {
+raw_container_running() {
   if (( DRY_RUN )); then
     return 0
   fi
   init_engine
-  local cn
-  cn="$(cname "$1")"
+  local cn="$1"
   if [[ "$ENGINE_KIND" == "tart" ]]; then
     if command -v jq >/dev/null 2>&1; then
       "$ENGINE_BIN" list --source local --format json 2>/dev/null \
@@ -621,6 +1240,10 @@ container_running() {
   [[ "$("$ENGINE_BIN" inspect --format '{{.State.Running}}' "$cn" 2>/dev/null || echo false)" == "true" ]]
 }
 
+container_running() {
+  raw_container_running "$(cname "$1")"
+}
+
 tart_wait_ready() {
   local name="$1"
   local cn="$2"
@@ -630,14 +1253,17 @@ tart_wait_ready() {
   [[ "$timeout" =~ ^[0-9]+$ ]] || die "invalid ZBX_TART_BOOT_TIMEOUT: $timeout"
   if (( DRY_RUN )); then
     print_cmd "$(dry_engine_label)" exec "$cn" true
+    notify_send "zbx: $name" "Tart VM ready ($cn)"
     return 0
   fi
   local elapsed=0
   while (( elapsed < timeout )); do
     if "$ENGINE_BIN" exec "$cn" true >/dev/null 2>&1; then
+      notify_send "zbx: $name" "Tart VM ready ($cn)"
       return 0
     fi
     if [[ -n "$vm_pid" ]] && ! kill -0 "$vm_pid" 2>/dev/null; then
+      notify_send "zbx: $name" "Tart VM boot failed ($cn)"
       local tail_msg=""
       [[ -f "$log_file" ]] && tail_msg="$(tail -n 10 "$log_file" 2>/dev/null || true)"
       if [[ -n "$tail_msg" ]]; then
@@ -648,13 +1274,14 @@ tart_wait_ready() {
     sleep 2
     elapsed=$((elapsed + 2))
   done
+  notify_send "zbx: $name" "Tart VM boot timed out after ${timeout}s ($cn)"
   die "Tart VM '$cn' did not respond to guest agent within ${timeout}s (see $log_file; ensure base image includes tart-guest-agent)"
 }
 
 tart_start_vm() {
   local name="$1"
   local cn="$2"
-  local log_dir="$HOME/.cache/zbx/logs"
+  local log_dir="${ZBX_CACHE_DIR:-$HOME/.cache/zbx}/logs"
   local log_file="${log_dir}/${cn}.log"
   if (( DRY_RUN )); then
     print_cmd "$(dry_engine_label)" run --no-graphics --no-audio --no-usb-accessories --no-clipboard "$cn"
@@ -670,6 +1297,105 @@ tart_start_vm() {
     "$cn" </dev/null >"$log_file" 2>&1 &
   local vm_pid=$!
   tart_wait_ready "$name" "$cn" "$log_file" "$vm_pid"
+}
+
+tart_spec_file() {
+  local cn="$1"
+  printf '%s/tart-spec/%s.spec\n' "${ZBX_CACHE_DIR:-$HOME/.cache/zbx}" "$cn"
+}
+
+write_tart_spec() {
+  local cn="$1"
+  local spec_hash="$2"
+  local image="$3"
+  local memory="$4"
+  local cpus="$5"
+  local spec_file spec_dir tmp_file
+  spec_file="$(tart_spec_file "$cn")"
+  spec_dir="$(dirname "$spec_file")"
+  mkdir -p "$spec_dir"
+  tmp_file="${spec_file}.tmp.$$"
+  {
+    printf 'SPEC_HASH=%s\n' "$spec_hash"
+    printf 'IMAGE=%s\n' "$image"
+    printf 'MEMORY=%s\n' "$memory"
+    printf 'CPUS=%s\n' "$cpus"
+  } > "$tmp_file"
+  mv "$tmp_file" "$spec_file"
+}
+
+remove_tart_spec() {
+  local cn="$1"
+  local spec_file
+  spec_file="$(tart_spec_file "$cn")"
+  rm -f "$spec_file"
+}
+
+check_tart_spec_drift() {
+  local name="$1"
+  local cn="$2"
+  local want_image="$3"
+  local want_memory="$4"
+  local want_cpus="$5"
+
+  local hint_flag
+  hint_flag="$(hint_name_flag "$name")"
+  local spec_file
+  spec_file="$(tart_spec_file "$cn")"
+  if [[ ! -f "$spec_file" ]]; then
+    warn "box '$name' ($cn) is missing spec metadata ($spec_file); settings may have drifted (re-run with --recreate or run: zbx down${hint_flag})"
+    return 0
+  fi
+
+  local have_hash="" have_image="" have_memory="" have_cpus=""
+  local has_image=0 has_memory=0 has_cpus=0
+  local raw key val
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    [[ "$raw" == *=* ]] || continue
+    key="${raw%%=*}"
+    val="${raw#*=}"
+    case "$key" in
+      SPEC_HASH) have_hash="$val" ;;
+      IMAGE)     has_image=1; have_image="$val" ;;
+      MEMORY)    has_memory=1; have_memory="$val" ;;
+      CPUS)      has_cpus=1; have_cpus="$val" ;;
+    esac
+  done < "$spec_file"
+
+  if [[ -z "$have_hash" ]]; then
+    warn "box '$name' ($cn) is missing spec metadata (SPEC_HASH missing in $spec_file); settings may have drifted (re-run with --recreate or run: zbx down${hint_flag})"
+    return 0
+  fi
+
+  local effective_image="$want_image"
+  if [[ -z "$effective_image" ]]; then
+    effective_image="$have_image"
+  fi
+
+  local want_hash
+  want_hash="$(compute_spec_hash "$effective_image" "$want_memory" "$want_cpus" "bridge" "0" "" "")"
+  if [[ "$have_hash" == "$want_hash" ]]; then
+    return 0
+  fi
+
+  local -a DRIFT_DIFFS=()
+  if [[ -n "$want_image" ]] && (( has_image )); then
+    append_drift_diff "image" "$have_image" "$want_image"
+  fi
+  if (( has_memory )); then
+    append_drift_diff "memory" "$have_memory" "$want_memory"
+  fi
+  if (( has_cpus )); then
+    append_drift_diff "cpus" "$have_cpus" "$want_cpus"
+  fi
+
+  if (( ${#DRIFT_DIFFS[@]} > 0 )); then
+    local diffs_str
+    diffs_str="$(join_comma_space "${DRIFT_DIFFS[@]}")"
+    warn "box '$name' ($cn) config drifted: ${diffs_str} (re-run with --recreate or run: zbx down${hint_flag})"
+  else
+    warn "box '$name' ($cn) config drifted: spec hash changed (${have_hash:0:12} -> ${want_hash:0:12}) (re-run with --recreate or run: zbx down${hint_flag})"
+  fi
 }
 
 do_up_tart() {
@@ -693,26 +1419,41 @@ do_up_tart() {
   cpus_int="$(cpus_to_int "$cpus")"
   cn="$(cname "$name")"
 
-  if container_exists "$name"; then
+  if (( RECREATE )); then
+    if [[ -z "$image" || "$image" == localhost/dev-* ]]; then
+      die "tart engine requires an explicit macOS VM IMAGE in your profile (or --image <vm-or-oci-image>)"
+    fi
+    validate_image "$image"
+    destroy_box "$name" 1
+  elif container_exists "$name"; then
+    if (( ! DRY_RUN )); then
+      check_tart_spec_drift "$name" "$cn" "$image" "$memory" "$cpus_int"
+    fi
     if ! container_running "$name"; then
       echo "zbx: starting existing Tart VM: $cn"
       tart_start_vm "$name" "$cn"
     fi
     echo "zbx: ready (existing): $name ($cn, engine=tart)"
     return 0
+  else
+    if [[ -z "$image" || "$image" == localhost/dev-* ]]; then
+      die "tart engine requires an explicit macOS VM IMAGE in your profile (or --image <vm-or-oci-image>)"
+    fi
+    validate_image "$image"
   fi
 
-  if [[ -z "$image" || "$image" == localhost/dev-* ]]; then
-    die "tart engine requires an explicit macOS VM IMAGE in your profile (or --image <vm-or-oci-image>)"
-  fi
+  local want_hash
+  want_hash="$(compute_spec_hash "$image" "$memory" "$cpus_int" "bridge" "0" "" "")"
 
-  validate_image "$image"
   run_engine clone "$image" "$cn"
   if ! run_engine set "$cn" --cpu "$cpus_int" --memory "$mem_mb"; then
     if (( ! DRY_RUN )) && container_exists "$name"; then
       "$ENGINE_BIN" delete "$cn" >/dev/null 2>&1 || true
     fi
     exit 1
+  fi
+  if (( ! DRY_RUN )); then
+    write_tart_spec "$cn" "$want_hash" "$image" "$memory" "$cpus_int"
   fi
   echo "zbx: starting Tart VM: $cn (zero host mounts)"
   tart_start_vm "$name" "$cn"
@@ -779,6 +1520,231 @@ append_port_flag() {
   LOCAL_PORTS+=("$lport")
 }
 
+canonicalize_ports() {
+  (( $# > 0 )) || return 0
+  local -a norm=()
+  local spec lport rport
+  for spec in "$@"; do
+    [[ -n "$spec" ]] || continue
+    if [[ "$spec" == *:* ]]; then
+      lport="${spec%%:*}"
+      rport="${spec#*:}"
+    else
+      lport="$spec"
+      rport="$spec"
+    fi
+    validate_port "$lport"
+    validate_port "$rport"
+    norm+=("${lport}:${rport}")
+  done
+  (( ${#norm[@]} > 0 )) || return 0
+  local sorted line out=""
+  sorted="$(printf '%s\n' "${norm[@]}" | LC_ALL=C sort -u)"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    if [[ -n "$out" ]]; then
+      out+=",${line}"
+    else
+      out="$line"
+    fi
+  done <<< "$sorted"
+  printf '%s' "$out"
+}
+
+compute_spec_hash() {
+  local image="$1"
+  local memory="$2"
+  local cpus="$3"
+  local network="$4"
+  local readonly_fs="$5"
+  local ports_canon="$6"
+  local egress_canon="${7-${SPEC_EGRESS_CANONICAL:-}}"
+  local ro_val="0"
+  if [[ "$readonly_fs" == "1" || "$readonly_fs" == "true" ]]; then
+    ro_val="1"
+  fi
+  printf 'v1\nimage=%s\nmemory=%s\ncpus=%s\nnetwork=%s\nreadonly=%s\nports=%s\negress=%s\n' \
+    "$image" "$memory" "$cpus" "$network" "$ro_val" "$ports_canon" "$egress_canon" \
+    | sha256_stdin
+}
+
+format_spec_val() {
+  local v="${1:-}"
+  if [[ -n "$v" ]]; then
+    printf '%s' "$v"
+  else
+    printf 'none'
+  fi
+}
+
+append_drift_diff() {
+  local field="$1"
+  local old_val="$2"
+  local new_val="$3"
+  if [[ "$old_val" != "$new_val" ]]; then
+    local old_disp new_disp
+    old_disp="$(format_spec_val "$old_val")"
+    new_disp="$(format_spec_val "$new_val")"
+    DRIFT_DIFFS+=("${field} (${old_disp} -> ${new_disp})")
+  fi
+}
+
+join_comma_space() {
+  local out="" item
+  for item in "$@"; do
+    if [[ -n "$out" ]]; then
+      out+=", ${item}"
+    else
+      out="$item"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+check_container_spec_drift() {
+  local name="$1"
+  local cn="$2"
+  local want_hash="$3"
+  local want_image="$4"
+  local want_memory="$5"
+  local want_cpus="$6"
+  local want_network="$7"
+  local want_readonly="$8"
+  local want_ports="$9"
+  local want_egress="${10}"
+
+  local raw_labels
+  raw_labels="$("$ENGINE_BIN" inspect --format '{{if .Config}}{{range $k, $v := .Config.Labels}}{{$k}}={{$v}}{{"\n"}}{{end}}{{end}}' "$cn" 2>/dev/null || true)"
+
+  local have_hash=""
+  local have_image="" have_memory="" have_cpus="" have_network="" have_readonly="" have_ports="" have_egress=""
+  local has_image=0 has_memory=0 has_cpus=0 has_network=0 has_readonly=0 has_ports=0 has_egress=0
+  local line key val
+  while IFS= read -r line; do
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    [[ "$val" == "<no value>" ]] && val=""
+    case "$key" in
+      zbx.spec-hash)     have_hash="$val" ;;
+      zbx.spec.image)    has_image=1; have_image="$val" ;;
+      zbx.spec.memory)   has_memory=1; have_memory="$val" ;;
+      zbx.spec.cpus)     has_cpus=1; have_cpus="$val" ;;
+      zbx.spec.network)  has_network=1; have_network="$val" ;;
+      zbx.spec.readonly) has_readonly=1; have_readonly="$val" ;;
+      zbx.spec.ports)    has_ports=1; have_ports="$val" ;;
+      zbx.spec.egress)   has_egress=1; have_egress="$val" ;;
+    esac
+  done <<< "$raw_labels"
+
+  local hint_flag
+  hint_flag="$(hint_name_flag "$name")"
+  if [[ -z "$have_hash" ]]; then
+    warn "box '$name' ($cn) is missing spec metadata (zbx.spec-hash); settings may have drifted (re-run with --recreate or run: zbx down${hint_flag})"
+    return 0
+  fi
+
+  if [[ "$have_hash" == "$want_hash" ]]; then
+    return 0
+  fi
+
+  local has_core_labels=0
+  if (( has_image && has_memory && has_cpus && has_network && has_readonly )); then
+    has_core_labels=1
+  fi
+
+  local -a DRIFT_DIFFS=()
+  if (( has_image )); then
+    append_drift_diff "image" "$have_image" "$want_image"
+  fi
+  if (( has_memory )); then
+    append_drift_diff "memory" "$have_memory" "$want_memory"
+  fi
+  if (( has_cpus )); then
+    append_drift_diff "cpus" "$have_cpus" "$want_cpus"
+  fi
+  if (( has_network )); then
+    append_drift_diff "network" "$have_network" "$want_network"
+  fi
+  if (( has_readonly )); then
+    append_drift_diff "readonly" "$have_readonly" "$want_readonly"
+  fi
+  if (( has_ports || has_core_labels )); then
+    append_drift_diff "ports" "$have_ports" "$want_ports"
+  fi
+  if (( has_egress || has_core_labels )); then
+    append_drift_diff "egress" "$have_egress" "$want_egress"
+  fi
+
+  if (( ${#DRIFT_DIFFS[@]} > 0 )); then
+    local diffs_str
+    diffs_str="$(join_comma_space "${DRIFT_DIFFS[@]}")"
+    warn "box '$name' ($cn) config drifted: ${diffs_str} (re-run with --recreate or run: zbx down${hint_flag})"
+  else
+    warn "box '$name' ($cn) config drifted: spec hash changed (${have_hash:0:12} -> ${want_hash:0:12}) (re-run with --recreate or run: zbx down${hint_flag})"
+  fi
+}
+
+destroy_box() {
+  local name="$1"
+  local quiet_missing="${2:-0}"
+  local cn proxy_cn net_cn
+  cn="$(cname "$name")"
+  proxy_cn="$(proxy_cname "$name")"
+  net_cn="$(net_cname "$name")"
+
+  if [[ "$(peek_engine_kind)" == "tart" ]]; then
+    if (( DRY_RUN )); then
+      run_engine stop "$cn"
+      run_engine delete "$cn"
+      return 0
+    fi
+    init_engine
+    if container_exists "$name"; then
+      if container_running "$name"; then
+        "$ENGINE_BIN" stop "$cn" >/dev/null 2>&1 || true
+      fi
+      run_engine_quiet delete "$cn"
+      remove_tart_spec "$cn"
+      echo "zbx: destroyed: $name ($cn)"
+    else
+      remove_tart_spec "$cn"
+      if (( ! quiet_missing )); then
+        echo "zbx: not found: $name"
+      fi
+    fi
+    return 0
+  fi
+
+  if (( DRY_RUN )); then
+    run_engine rm -f "$cn"
+    if [[ -n "$PROF_ALLOW_HOSTS" || -n "$PROF_SECRET_HEADERS" ]]; then
+      run_engine rm -f "$proxy_cn"
+      run_engine network rm "$net_cn"
+    fi
+    return 0
+  fi
+  init_engine
+  local removed=0
+  if container_exists "$name"; then
+    run_engine_quiet rm -f "$cn"
+    removed=1
+  fi
+  if raw_container_exists "$proxy_cn"; then
+    run_engine_quiet rm -f "$proxy_cn"
+    removed=1
+  fi
+  if network_exists "$net_cn"; then
+    run_engine_quiet network rm "$net_cn"
+    removed=1
+  fi
+  if (( removed )); then
+    echo "zbx: destroyed: $name"
+  elif (( ! quiet_missing )); then
+    echo "zbx: not found: $name"
+  fi
+}
+
 find_port_owner_container() {
   local lport="$1"
   local skip_cn="$2"
@@ -786,6 +1752,16 @@ find_port_owner_container() {
     | awk -F'\t' -v skip="$skip_cn" -v pat="(^|[[:space:],])[^[:space:],]*:${lport}->" '
         $1 != "" && $1 != skip && $2 ~ pat { print $1; exit }
       ' || true
+}
+
+container_owns_port() {
+  local cn="$1"
+  local lport="$2"
+  "$ENGINE_BIN" ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null \
+    | awk -F'\t' -v target="$cn" -v pat="(^|[[:space:],])[^[:space:],]*:${lport}->" '
+        $1 == target && $2 ~ pat { found=1; exit }
+        END { exit !found }
+      '
 }
 
 find_port_owner_process() {
@@ -804,19 +1780,119 @@ check_port_conflicts() {
 
   local eng_label
   eng_label="$(basename "$ENGINE_BIN")"
-  local pfile="$DEFAULT_CONFIG_DIR/repos/${name}.env"
+  local pfile="${PROF_SOURCE_FILE:-$DEFAULT_CONFIG_DIR/repos/${name}.env}"
+  local hint_flag
+  hint_flag="$(hint_name_flag "$name")"
   local lport owner proc_owner
   for lport in "$@"; do
     [[ -n "$lport" ]] || continue
     owner="$(find_port_owner_container "$lport" "$cn")"
     if [[ -n "$owner" ]]; then
-      die "port $lport is already used by running container '$owner' (stop it with: $eng_label stop $owner, or change PORTS in $pfile and run: zbx down --name $name)"
+      die "port $lport is already used by running container '$owner' (stop it with: $eng_label stop $owner, or change PORTS in $pfile and run: zbx down${hint_flag})"
     fi
-    proc_owner="$(find_port_owner_process "$lport")"
-    if [[ -n "$proc_owner" ]]; then
-      die "port $lport is already in use on the host by $proc_owner (stop that process, or change PORTS in $pfile and run: zbx down --name $name)"
+    if ! container_owns_port "$cn" "$lport"; then
+      proc_owner="$(find_port_owner_process "$lport")"
+      if [[ -n "$proc_owner" ]]; then
+        die "port $lport is already in use on the host by $proc_owner (stop that process, or change PORTS in $pfile and run: zbx down${hint_flag})"
+      fi
     fi
   done
+}
+
+resolve_proxy_script() {
+  if [[ -f "$DEFAULT_CONFIG_DIR/images/zbx-egress-proxy.py" ]]; then
+    printf '%s\n' "$DEFAULT_CONFIG_DIR/images/zbx-egress-proxy.py"
+  elif [[ -f "$REPO_SHARE_DIR/images/zbx-egress-proxy.py" ]]; then
+    printf '%s\n' "$REPO_SHARE_DIR/images/zbx-egress-proxy.py"
+  else
+    die "egress proxy script not found (checked $DEFAULT_CONFIG_DIR/images/zbx-egress-proxy.py and $REPO_SHARE_DIR/images/zbx-egress-proxy.py)"
+  fi
+}
+
+rollback_egress_setup() {
+  local cn="$1"
+  local proxy_cn="$2"
+  local net_cn="$3"
+  EGRESS_SEC_VALUES=()
+  (( ! DRY_RUN )) || return 0
+  if raw_container_exists "$cn"; then
+    "$ENGINE_BIN" rm -f "$cn" >/dev/null 2>&1 || true
+  fi
+  if raw_container_exists "$proxy_cn"; then
+    "$ENGINE_BIN" rm -f "$proxy_cn" >/dev/null 2>&1 || true
+  fi
+  if network_exists "$net_cn"; then
+    "$ENGINE_BIN" network rm "$net_cn" >/dev/null 2>&1 || true
+  fi
+}
+
+proxy_listening() {
+  local proxy_cn="$1"
+  "$ENGINE_BIN" exec "$proxy_cn" python3 -c \
+    'import socket; s = socket.create_connection(("127.0.0.1", 8080), 0.5); s.close()' >/dev/null 2>&1
+}
+
+wait_proxy_ready() {
+  local proxy_cn="$1"
+  local max_tries="${ZBX_PROXY_READY_TRIES:-20}"
+  [[ "$max_tries" =~ ^[1-9][0-9]*$ ]] || max_tries=20
+  local i
+  for (( i = 0; i < max_tries; i++ )); do
+    if proxy_listening "$proxy_cn"; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+cleanup_proxy_config_file() {
+  local proxy_cn="$1"
+  "$ENGINE_BIN" exec "$proxy_cn" rm -f /run/zbx/config.json >/dev/null 2>&1 || true
+}
+
+bootstrap_egress_proxy() {
+  local proxy_cn="$1"
+  local proxy_script="$2"
+
+  if (( DRY_RUN )); then
+    printf '+ %s exec -i %s sh -c %s < %s\n' \
+      "$(quote_arg "$(dry_engine_label)")" \
+      "$(quote_arg "$proxy_cn")" \
+      "$(quote_arg 'cat > /run/zbx/egress_proxy.py')" \
+      "$(quote_arg "$proxy_script")"
+    printf '+ <config.json via stdin> | %s exec -i %s sh -c %s\n' \
+      "$(quote_arg "$(dry_engine_label)")" \
+      "$(quote_arg "$proxy_cn")" \
+      "$(quote_arg 'umask 077 && cat > /run/zbx/config.json')"
+    run_engine exec -d "$proxy_cn" python3 /run/zbx/egress_proxy.py /run/zbx/config.json
+    return 0
+  fi
+
+  if ! "$ENGINE_BIN" exec -i "$proxy_cn" sh -c 'cat > /run/zbx/egress_proxy.py' < "$proxy_script"; then
+    return 1
+  fi
+  if ! emit_egress_config_json | "$ENGINE_BIN" exec -i "$proxy_cn" sh -c 'umask 077 && cat > /run/zbx/config.json'; then
+    EGRESS_SEC_VALUES=()
+    cleanup_proxy_config_file "$proxy_cn"
+    return 1
+  fi
+  EGRESS_SEC_VALUES=()
+
+  if ! run_engine_quiet exec -d "$proxy_cn" sh -c 'exec python3 /run/zbx/egress_proxy.py /run/zbx/config.json 2>/run/zbx/proxy.err'; then
+    cleanup_proxy_config_file "$proxy_cn"
+    return 1
+  fi
+  if ! wait_proxy_ready "$proxy_cn"; then
+    cleanup_proxy_config_file "$proxy_cn"
+    local err_tail=""
+    err_tail="$("$ENGINE_BIN" exec "$proxy_cn" sh -c 'tail -n 10 /run/zbx/proxy.err 2>/dev/null || true' 2>/dev/null || true)"
+    if [[ -n "$err_tail" ]]; then
+      echo "zbx: egress proxy stderr ($proxy_cn):"$'\n'"$err_tail" >&2
+    fi
+    return 1
+  fi
+  return 0
 }
 
 do_up() {
@@ -833,6 +1909,20 @@ do_up() {
   validate_memory "$memory"
   validate_cpus "$cpus"
 
+  local egress_enabled=0
+  if [[ -n "$PROF_ALLOW_HOSTS" || -n "$PROF_SECRET_HEADERS" ]]; then
+    if [[ "$(peek_engine_kind)" == "tart" ]]; then
+      die "tart engine does not support ALLOW_HOSTS / SECRET_HEADERS egress proxy yet"
+    fi
+    if [[ "$network" == "none" ]]; then
+      die "ALLOW_HOSTS cannot be combined with --network none"
+    fi
+    parse_egress_config "$PROF_ALLOW_HOSTS" "$PROF_SECRET_HEADERS"
+    if (( ${#EGRESS_ALLOW_HOSTS[@]} > 0 )); then
+      egress_enabled=1
+    fi
+  fi
+
   if [[ "$(peek_engine_kind)" == "tart" ]]; then
     (( DRY_RUN )) || init_engine
     do_up_tart "$name" "$image" "$network" "$memory" "$cpus" "$readonly_fs" "$@"
@@ -841,6 +1931,13 @@ do_up() {
 
   validate_image "$image"
 
+  local proxy_image="${ZBX_PROXY_IMAGE:-localhost/dev-base:latest}"
+  local proxy_script=""
+  if (( egress_enabled )); then
+    validate_image "$proxy_image"
+    proxy_script="$(resolve_proxy_script)"
+  fi
+
   local -a PORT_FLAGS=()
   local -a LOCAL_PORTS=()
   local spec
@@ -848,31 +1945,84 @@ do_up() {
     [[ -n "$spec" ]] && append_port_flag "$spec"
   done
 
+  local ports_canon ro_val egress_canon want_hash
+  ports_canon="$(canonicalize_ports "$@")"
+  ro_val="0"
+  (( readonly_fs )) && ro_val="1"
+  if (( egress_enabled )); then
+    egress_canon="$(compute_egress_spec_canonical)"
+  else
+    egress_canon="${SPEC_EGRESS_CANONICAL:-}"
+  fi
+  want_hash="$(compute_spec_hash "$image" "$memory" "$cpus" "$network" "$ro_val" "$ports_canon" "$egress_canon")"
+
   ensure_machine
   if (( ! DRY_RUN )); then
     init_engine
     if ! image_exists "$image"; then
       die "image '$image' not found (run: zbx images build all)"
     fi
+    if (( egress_enabled )) && ! image_exists "$proxy_image"; then
+      die "proxy image '$proxy_image' not found (run: zbx images build base, or set ZBX_PROXY_IMAGE)"
+    fi
   fi
 
-  local cn
+  local cn proxy_cn net_cn
   cn="$(cname "$name")"
-  if container_exists "$name"; then
-    if ! container_running "$name"; then
-      if (( ! DRY_RUN )); then
-        check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+  proxy_cn="$(proxy_cname "$name")"
+  net_cn="$(net_cname "$name")"
+
+  if (( RECREATE )); then
+    if (( ! DRY_RUN )); then
+      check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+      if (( egress_enabled )); then
+        resolve_egress_secrets
       fi
+    fi
+    destroy_box "$name" 1
+  elif container_exists "$name"; then
+    if ! container_running "$name" && (( ! DRY_RUN )); then
+      check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+    fi
+    if (( ! DRY_RUN )); then
+      check_container_spec_drift "$name" "$cn" "$want_hash" "$image" "$memory" "$cpus" "$network" "$ro_val" "$ports_canon" "$egress_canon"
+    fi
+    if (( egress_enabled )); then
+      if ! raw_container_exists "$proxy_cn"; then
+        local hint_flag
+        hint_flag="$(hint_name_flag "$name")"
+        die "box '$name' ($cn) was created without an egress proxy sidecar, but ALLOW_HOSTS is now configured; recreate it to enforce egress lockdown (re-run with --recreate or run: zbx down${hint_flag} && zbx up${hint_flag})"
+      fi
+      if ! raw_container_running "$proxy_cn"; then
+        if (( ! DRY_RUN )); then
+          resolve_egress_secrets
+        fi
+        run_engine_quiet start "$proxy_cn"
+        if ! bootstrap_egress_proxy "$proxy_cn" "$proxy_script"; then
+          die "failed to restart egress proxy inside '$proxy_cn'"
+        fi
+      elif (( ! DRY_RUN )) && ! proxy_listening "$proxy_cn"; then
+        resolve_egress_secrets
+        if ! bootstrap_egress_proxy "$proxy_cn" "$proxy_script"; then
+          die "failed to re-bootstrap stopped egress proxy daemon inside '$proxy_cn'"
+        fi
+      fi
+    fi
+    if ! container_running "$name"; then
       run_engine_quiet start "$cn"
     fi
     echo "zbx: ready (existing): $name ($cn)"
     return 0
+  else
+    if (( ! DRY_RUN )); then
+      check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
+      if (( egress_enabled )); then
+        resolve_egress_secrets
+      fi
+    fi
   fi
 
-  if (( ! DRY_RUN )); then
-    check_port_conflicts "$name" "$cn" ${LOCAL_PORTS[@]+"${LOCAL_PORTS[@]}"}
-  fi
-
+  local workload_network="$network"
   local -a extra_flags=()
   if (( readonly_fs )); then
     extra_flags+=(
@@ -880,6 +2030,94 @@ do_up() {
       --tmpfs "/home/dev:rw,nosuid,nodev,mode=1777,size=2g"
       --tmpfs "/work:rw,nosuid,nodev,mode=1777,size=4g"
     )
+  fi
+
+  if (( egress_enabled )); then
+    if [[ "$(peek_engine_kind)" == "docker" ]] && (( ${#LOCAL_PORTS[@]} > 0 )); then
+      warn "Docker may block host port forwarding (-p) to containers attached only to --internal networks; verify loopback reachability or use Podman when combining ALLOW_HOSTS with PORTS"
+    fi
+    workload_network="$net_cn"
+
+    if (( ! DRY_RUN )); then
+      ZBX_EGRESS_ROLLBACK_CN="$cn"
+      ZBX_EGRESS_ROLLBACK_PROXY="$proxy_cn"
+      ZBX_EGRESS_ROLLBACK_NET="$net_cn"
+      trap 'rollback_egress_setup "$ZBX_EGRESS_ROLLBACK_CN" "$ZBX_EGRESS_ROLLBACK_PROXY" "$ZBX_EGRESS_ROLLBACK_NET"; exit 130' INT TERM
+    fi
+
+    if ! run_engine_quiet network create --internal \
+      --label "zbx=true" \
+      --label "zbx.name=$name" \
+      "$net_cn"; then
+      trap - INT TERM
+      rollback_egress_setup "$cn" "$proxy_cn" "$net_cn"
+      die "failed to create internal network '$net_cn'"
+    fi
+
+    # Proxy sidecar: zero host mounts, read-only rootfs, locked-down capabilities.
+    # /run/zbx uses mode=1777 so non-root USER dev (uid 1001) in dev-base can write
+    # while config.json itself is written with umask 077 (0600) and unlinked on startup.
+    if ! run_engine_quiet run -d \
+      --name "$proxy_cn" \
+      --hostname "$proxy_cn" \
+      --network bridge \
+      --memory 256m \
+      --cpus 1 \
+      --read-only \
+      --tmpfs "/run/zbx:rw,nosuid,nodev,noexec,mode=1777,size=16m" \
+      --tmpfs "/tmp:rw,nosuid,nodev,noexec,size=64m" \
+      --cap-drop=ALL \
+      --security-opt=no-new-privileges \
+      --pids-limit=512 \
+      --label "zbx=true" \
+      --label "zbx.name=$name" \
+      --label "zbx.role=proxy" \
+      "$proxy_image" \
+      sleep infinity; then
+      trap - INT TERM
+      rollback_egress_setup "$cn" "$proxy_cn" "$net_cn"
+      die "failed to start egress proxy sidecar '$proxy_cn'"
+    fi
+
+    if ! run_engine_quiet network connect "$net_cn" "$proxy_cn"; then
+      trap - INT TERM
+      rollback_egress_setup "$cn" "$proxy_cn" "$net_cn"
+      die "failed to connect egress proxy '$proxy_cn' to internal network '$net_cn'"
+    fi
+
+    if ! bootstrap_egress_proxy "$proxy_cn" "$proxy_script"; then
+      trap - INT TERM
+      rollback_egress_setup "$cn" "$proxy_cn" "$net_cn"
+      die "failed to initialize egress proxy inside '$proxy_cn'"
+    fi
+
+    extra_flags+=(
+      -e "HTTP_PROXY=http://${proxy_cn}:8080"
+      -e "HTTPS_PROXY=http://${proxy_cn}:8080"
+      -e "http_proxy=http://${proxy_cn}:8080"
+      -e "https_proxy=http://${proxy_cn}:8080"
+      -e "NO_PROXY=localhost,127.0.0.1,::1,${proxy_cn}"
+      -e "no_proxy=localhost,127.0.0.1,::1,${proxy_cn}"
+    )
+
+    if (( ${#EGRESS_SEC_HOSTS[@]} > 0 )); then
+      extra_flags+=(-e "ZBX_SECRET_GATEWAY=http://${proxy_cn}:8081")
+      local -a seen_wenvs=()
+      local wenv existing dup
+      for wenv in ${EGRESS_SEC_WORKLOAD_ENVS[@]+"${EGRESS_SEC_WORKLOAD_ENVS[@]}"}; do
+        dup=0
+        for existing in ${seen_wenvs[@]+"${seen_wenvs[@]}"}; do
+          if [[ "$existing" == "$wenv" ]]; then
+            dup=1
+            break
+          fi
+        done
+        if (( ! dup )); then
+          seen_wenvs+=("$wenv")
+          extra_flags+=(-e "${wenv}=${PROXY_PLACEHOLDER}")
+        fi
+      done
+    fi
   fi
 
   # Strict isolation invariants:
@@ -890,7 +2128,7 @@ do_up() {
   if ! run_engine_quiet run -d \
     --name "$cn" \
     --hostname "$name" \
-    --network "$network" \
+    --network "$workload_network" \
     --memory "$memory" \
     --cpus "$cpus" \
     --cap-drop=ALL \
@@ -898,18 +2136,36 @@ do_up() {
     --pids-limit=512 \
     --label "zbx=true" \
     --label "zbx.name=$name" \
+    --label "zbx.role=workload" \
+    --label "zbx.spec-hash=$want_hash" \
+    --label "zbx.spec.image=$image" \
+    --label "zbx.spec.memory=$memory" \
+    --label "zbx.spec.cpus=$cpus" \
+    --label "zbx.spec.network=$network" \
+    --label "zbx.spec.readonly=$ro_val" \
+    --label "zbx.spec.ports=$ports_canon" \
+    --label "zbx.spec.egress=$egress_canon" \
     ${extra_flags[@]+"${extra_flags[@]}"} \
     ${PORT_FLAGS[@]+"${PORT_FLAGS[@]}"} \
     "$image" \
     sleep infinity; then
-    # Avoid leaving a half-created container behind if starting the proxy failed
-    if (( ! DRY_RUN )) && container_exists "$name" && ! container_running "$name"; then
+    if (( egress_enabled )); then
+      trap - INT TERM
+      rollback_egress_setup "$cn" "$proxy_cn" "$net_cn"
+    elif (( ! DRY_RUN )) && container_exists "$name" && ! container_running "$name"; then
       "$ENGINE_BIN" rm -f "$cn" >/dev/null 2>&1 || true
     fi
     exit 1
   fi
+  if (( egress_enabled && ! DRY_RUN )); then
+    trap - INT TERM
+  fi
 
-  echo "zbx: ready: $name ($cn, image=$image, mem=$memory, cpus=$cpus, ro=$readonly_fs, net=$network)"
+  if (( egress_enabled )); then
+    echo "zbx: ready: $name ($cn, image=$image, mem=$memory, cpus=$cpus, ro=$readonly_fs, net=$workload_network, proxy=$proxy_cn)"
+  else
+    echo "zbx: ready: $name ($cn, image=$image, mem=$memory, cpus=$cpus, ro=$readonly_fs, net=$workload_network)"
+  fi
 }
 
 build_clean_script() {
@@ -935,12 +2191,12 @@ build_clean_script() {
   # -depth disables -prune in POSIX/GNU find (keeping even empty preserved dirs).
   local prune="\\( -name node_modules"
   local dir_guards="! -name node_modules ! -path '*/node_modules/*'"
-  local p
+  local p p_norm
   for p in "$@"; do
     [[ -n "$p" ]] || continue
-    validate_relpath "$p"
-    prune+=" -o -path \"${dest_ref}/${p}\""
-    dir_guards+=" ! -path \"${dest_ref}/${p}\" ! -path \"${dest_ref}/${p}/*\""
+    p_norm="$(normalize_relpath "$p")"
+    prune+=" -o -path \"${dest_ref}/${p_norm}\""
+    dir_guards+=" ! -path \"${dest_ref}/${p_norm}\" ! -path \"${dest_ref}/${p_norm}/*\""
   done
   prune+=" \\) -prune"
 
@@ -982,12 +2238,12 @@ do_sync() {
     archive_excl+=(":!dist")
     tar_excl+=(--exclude='dist' --exclude='./dist')
   fi
-  local p
+  local p p_norm
   for p in "$@"; do
     [[ -n "$p" ]] || continue
-    validate_relpath "$p"
-    archive_excl+=(":!${p}")
-    tar_excl+=(--exclude="$p" --exclude="./$p")
+    p_norm="$(normalize_relpath "$p")"
+    archive_excl+=(":!${p_norm}")
+    tar_excl+=(--exclude="$p_norm" --exclude="./$p_norm")
   done
 
   local tar_extract_cmd=""
@@ -1082,7 +2338,7 @@ do_install_if_needed() {
     hash_dir="/home/dev/.cache/zbx"
     hash_file="${hash_dir}/${name}.install-hash"
   fi
-  want_hash="$(compute_install_hash "$root")"
+  want_hash="$(compute_install_hash "$root")" || return $?
 
   if (( DRY_RUN )); then
     if [[ "$kind" == "tart" ]]; then
@@ -1112,8 +2368,8 @@ do_install_if_needed() {
   fi
 
   echo "zbx: installing deps: $install_cmd"
-  guest_exec_in_dir "$cn" "$dest" "$install_cmd"
-  "$ENGINE_BIN" exec "$cn" sh -c "mkdir -p \"$hash_dir\" && printf '%s\n' '$want_hash' > \"$hash_file\""
+  guest_exec_in_dir "$cn" "$dest" "$install_cmd" || return $?
+  "$ENGINE_BIN" exec "$cn" sh -c "mkdir -p \"$hash_dir\" && printf '%s\n' '$want_hash' > \"$hash_file\"" || return $?
 }
 
 run_container_command() {
@@ -1121,6 +2377,7 @@ run_container_command() {
   local dest="$2"
   local cmd_str="$3"
   local with_trap="$4"
+  local no_exec="${5:-0}"
   local cn kind
   cn="$(cname "$name")"
   kind="$(peek_engine_kind)"
@@ -1148,6 +2405,10 @@ run_container_command() {
       return 0
     fi
     init_engine
+    if (( no_exec )); then
+      "$ENGINE_BIN" exec "${tty_flags[@]}" "$cn" bash -lc "$tart_cmd"
+      return $?
+    fi
     exec "$ENGINE_BIN" exec "${tty_flags[@]}" "$cn" bash -lc "$tart_cmd"
   fi
 
@@ -1157,6 +2418,10 @@ run_container_command() {
   fi
 
   init_engine
+  if (( no_exec )); then
+    "$ENGINE_BIN" exec "${tty_flags[@]}" -w "$dest" "$cn" bash -lc "$wrapped"
+    return $?
+  fi
   exec "$ENGINE_BIN" exec "${tty_flags[@]}" -w "$dest" "$cn" bash -lc "$wrapped"
 }
 
@@ -1183,6 +2448,7 @@ cmd_lifecycle() {
   shift
 
   local name=""
+  local explicit_name=0
   local dirty=0
   local force_install=0
   local -a extra_args=()
@@ -1191,7 +2457,9 @@ cmd_lifecycle() {
     case "$1" in
       --dirty) dirty=1; shift ;;
       --force-install|--force) force_install=1; shift ;;
-      --name) name="${2:-}"; shift 2 ;;
+      --recreate) RECREATE=1; shift ;;
+      --name) require_opt_arg "$@"; name="$2"; explicit_name=1; shift 2 ;;
+      --notify) NOTIFY=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
       --) shift; extra_args+=("$@"); break ;;
       -h|--help) usage; exit 0 ;;
@@ -1201,12 +2469,12 @@ cmd_lifecycle() {
 
   local root
   root="$(default_repo_root)"
-  if [[ -z "$name" ]]; then
+  if (( ! explicit_name )); then
     name="$(default_name_for_repo "$root")"
   fi
   validate_name "$name"
 
-  load_profile "$name"
+  load_profile_for_box "$name" "$root" "$explicit_name"
   detect_toolchain "$root" "$PROF_TOOL"
 
   local image="${PROF_IMAGE:-$DET_IMAGE}"
@@ -1233,8 +2501,18 @@ cmd_lifecycle() {
 
   if [[ "$verb" == "install" ]]; then
     [[ -n "$install_cmd" ]] || die "no install command detected or configured for '$name'"
-    do_install_if_needed "$name" "$root" "$dest" "$install_cmd" "$DET_NEEDS_NODE_MODULES" 1
-    return 0
+    local install_rc=0
+    if do_install_if_needed "$name" "$root" "$dest" "$install_cmd" "$DET_NEEDS_NODE_MODULES" 1; then
+      install_rc=0
+    else
+      install_rc=$?
+    fi
+    if (( install_rc == 0 )); then
+      notify_send "zbx: $name" "install succeeded"
+    else
+      notify_send "zbx: $name" "install failed (exit $install_rc)"
+    fi
+    return "$install_rc"
   fi
 
   do_install_if_needed "$name" "$root" "$dest" "$install_cmd" "$DET_NEEDS_NODE_MODULES" "$force_install"
@@ -1247,7 +2525,7 @@ cmd_lifecycle() {
     build) run_cmd="${PROF_BUILD_CMD:-$DET_BUILD_CMD}" ;;
     *) die "internal error: unknown verb '$verb'" ;;
   esac
-  [[ -n "$run_cmd" ]] || die "no $verb command detected for '$name' (configure it in $DEFAULT_CONFIG_DIR/repos/${name}.env)"
+  [[ -n "$run_cmd" ]] || die "no $verb command detected for '$name' (configure it in ${PROF_SOURCE_FILE:-$DEFAULT_CONFIG_DIR/repos/${name}.env})"
 
   if (( ${#extra_args[@]} > 0 )); then
     local arg
@@ -1258,11 +2536,26 @@ cmd_lifecycle() {
 
   local use_trap=0
   [[ "$verb" == "dev" ]] && use_trap=1
+  if [[ "$verb" == "build" ]] && (( NOTIFY )); then
+    local build_rc=0
+    if run_container_command "$name" "$dest" "$run_cmd" "$use_trap" 1; then
+      build_rc=0
+    else
+      build_rc=$?
+    fi
+    if (( build_rc == 0 )); then
+      notify_send "zbx: $name" "build succeeded"
+    else
+      notify_send "zbx: $name" "build failed (exit $build_rc)"
+    fi
+    return "$build_rc"
+  fi
   run_container_command "$name" "$dest" "$run_cmd" "$use_trap"
 }
 
 cmd_up() {
   local name=""
+  local explicit_name=0
   local image=""
   local network=""
   local memory=""
@@ -1272,13 +2565,15 @@ cmd_up() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --name) name="${2:-}"; shift 2 ;;
-      --image) image="${2:-}"; shift 2 ;;
-      --network) network="${2:-}"; shift 2 ;;
-      --memory) memory="${2:-}"; shift 2 ;;
-      --cpus) cpus="${2:-}"; shift 2 ;;
+      --name) require_opt_arg "$@"; name="$2"; explicit_name=1; shift 2 ;;
+      --image) require_opt_arg "$@"; image="$2"; shift 2 ;;
+      --network) require_opt_arg "$@"; network="$2"; shift 2 ;;
+      --memory) require_opt_arg "$@"; memory="$2"; shift 2 ;;
+      --cpus) require_opt_arg "$@"; cpus="$2"; shift 2 ;;
       --ro|--read-only) readonly_fs=1; shift ;;
-      -p|--port) ports+=("${2:-}"); shift 2 ;;
+      -p|--port) require_opt_arg "$@"; ports+=("$2"); shift 2 ;;
+      --recreate) RECREATE=1; shift ;;
+      --notify) NOTIFY=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown option for up: $1" ;;
@@ -1287,10 +2582,12 @@ cmd_up() {
 
   local root
   root="$(default_repo_root)"
-  [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
+  if (( ! explicit_name )); then
+    name="$(default_name_for_repo "$root")"
+  fi
   validate_name "$name"
 
-  load_profile "$name"
+  load_profile_for_box "$name" "$root" "$explicit_name"
   detect_toolchain "$root" "$PROF_TOOL"
 
   if [[ -z "$image" ]]; then
@@ -1321,6 +2618,7 @@ cmd_up() {
 
 cmd_sync() {
   local name=""
+  local explicit_name=0
   local repo=""
   local dest=""
   local include_dist=0
@@ -1330,13 +2628,13 @@ cmd_sync() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --name) name="${2:-}"; shift 2 ;;
-      --repo) repo="${2:-}"; shift 2 ;;
-      --dest) dest="${2:-}"; shift 2 ;;
+      --name) require_opt_arg "$@"; name="$2"; explicit_name=1; shift 2 ;;
+      --repo) require_opt_arg "$@"; repo="$2"; shift 2 ;;
+      --dest) require_opt_arg "$@"; dest="$2"; shift 2 ;;
       --include-dist) include_dist=1; shift ;;
       --dirty) dirty=1; shift ;;
       --keep-deps) keep_deps=1; shift ;;
-      --preserve) preserve+=("${2:-}"); shift 2 ;;
+      --preserve) require_opt_arg "$@"; preserve+=("$2"); shift 2 ;;
       --dry-run) DRY_RUN=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown option for sync: $1" ;;
@@ -1344,9 +2642,11 @@ cmd_sync() {
   done
 
   repo="${repo:-$(default_repo_root)}"
-  [[ -n "$name" ]] || name="$(default_name_for_repo "$repo")"
+  if (( ! explicit_name )); then
+    name="$(default_name_for_repo "$repo")"
+  fi
   validate_name "$name"
-  load_profile "$name"
+  load_profile_for_box "$name" "$repo" "$explicit_name"
   dest="${dest:-${PROF_DEST:-$(default_dest_for_engine)}}"
 
   if (( ${#preserve[@]} == 0 )) && [[ -n "$PROF_PRESERVE" ]]; then
@@ -1360,12 +2660,13 @@ cmd_sync() {
 
 cmd_pull() {
   local name=""
+  local explicit_name=0
   local dir=""
   local -a positional=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --name) name="${2:-}"; shift 2 ;;
-      --dir) dir="${2:-}"; shift 2 ;;
+      --name) require_opt_arg "$@"; name="$2"; explicit_name=1; shift 2 ;;
+      --dir) require_opt_arg "$@"; dir="$2"; shift 2 ;;
       --dry-run) DRY_RUN=1; shift ;;
       --) shift; positional+=("$@"); break ;;
       -h|--help) usage; exit 0 ;;
@@ -1381,12 +2682,15 @@ cmd_pull() {
   if [[ -d "$local_path" ]]; then
     local_path="${local_path%/}/$(basename "$remote_path")"
   fi
+  validate_out_path "$local_path"
 
   local root
   root="$(default_repo_root)"
-  [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
+  if (( ! explicit_name )); then
+    name="$(default_name_for_repo "$root")"
+  fi
   validate_name "$name"
-  load_profile "$name"
+  load_profile_for_box "$name" "$root" "$explicit_name"
   dir="${dir:-${PROF_DEST:-$(default_dest_for_engine)}}"
   validate_dest "$dir"
 
@@ -1397,13 +2701,13 @@ cmd_pull() {
     resolved_remote="${dir%/}/${remote_path}"
   fi
 
-  local remote_script
+  local remote_script remote_arg
   if [[ "$resolved_remote" == "~/"* ]]; then
-    local rel_esc
-    rel_esc="$(printf '%s' "${resolved_remote#\~/}" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g')"
-    remote_script="p=\"\$HOME/${rel_esc}\"; if [ ! -f \"\$p\" ]; then echo \"zbx: remote file not found: \$p\" >&2; exit 1; fi; exec cat \"\$p\""
+    remote_arg="${resolved_remote#\~/}"
+    remote_script='p="$HOME/$1"; if [ ! -f "$p" ]; then echo "zbx: remote file not found: $p" >&2; exit 1; fi; exec cat "$p"'
   else
-    remote_script="if [ ! -f \"\$1\" ]; then echo \"zbx: remote file not found: \$1\" >&2; exit 1; fi; exec cat \"\$1\""
+    remote_arg="$resolved_remote"
+    remote_script='if [ ! -f "$1" ]; then echo "zbx: remote file not found: $1" >&2; exit 1; fi; exec cat "$1"'
   fi
 
   ensure_machine
@@ -1414,39 +2718,477 @@ cmd_pull() {
   local cn
   cn="$(cname "$name")"
   if (( DRY_RUN )); then
-    if [[ "$resolved_remote" == "~/"* ]]; then
-      printf '+ %q exec -i %q sh -c %q > %q\n' "$(dry_engine_label)" "$cn" "$remote_script" "$local_path"
-    else
-      printf '+ %q exec -i %q sh -c %q _ %q > %q\n' "$(dry_engine_label)" "$cn" "$remote_script" "$resolved_remote" "$local_path"
-    fi
+    printf '+ %q exec -i %q sh -c %q _ %q > %q\n' "$(dry_engine_label)" "$cn" "$remote_script" "$remote_arg" "$local_path"
     return 0
   fi
 
-  mkdir -p "$(dirname "$local_path")"
-  local tmp_out="${local_path}.zbx-tmp.$$"
+  local local_dir
+  local_dir="$(dirname "$local_path")"
+  mkdir -p "$local_dir"
+  local tmp_out
+  tmp_out="$(mktemp "${local_dir%/}/.zbx-tmp.XXXXXX")"
   init_engine
-  if [[ "$resolved_remote" == "~/"* ]]; then
-    if ! "$ENGINE_BIN" exec -i "$cn" sh -c "$remote_script" >"$tmp_out"; then
-      rm -f "$tmp_out"
-      exit 1
-    fi
-  else
-    if ! "$ENGINE_BIN" exec -i "$cn" sh -c "$remote_script" _ "$resolved_remote" >"$tmp_out"; then
-      rm -f "$tmp_out"
-      exit 1
-    fi
+  if ! "$ENGINE_BIN" exec -i "$cn" sh -c "$remote_script" _ "$remote_arg" >"$tmp_out"; then
+    rm -f "$tmp_out"
+    exit 1
   fi
   mv "$tmp_out" "$local_path"
   echo "zbx: pulled $name:$resolved_remote -> $local_path"
 }
 
+ZBX_DIFF_TMP_DIR=""
+ZBX_DIFF_TMP_OUT=""
+
+cleanup_diff_tmp() {
+  if [[ -n "${ZBX_DIFF_TMP_OUT:-}" ]]; then
+    rm -f "$ZBX_DIFF_TMP_OUT" 2>/dev/null || true
+    ZBX_DIFF_TMP_OUT=""
+  fi
+  if [[ -n "${ZBX_DIFF_TMP_DIR:-}" && -d "$ZBX_DIFF_TMP_DIR" ]]; then
+    find "$ZBX_DIFF_TMP_DIR" -type d -exec chmod u+rwx {} + 2>/dev/null || true
+    rm -rf "$ZBX_DIFF_TMP_DIR" 2>/dev/null || true
+    ZBX_DIFF_TMP_DIR=""
+  fi
+}
+
+build_guest_tar_script() {
+  local dest="$1"
+  local include_dist="$2"
+  shift 2
+
+  local d_expr
+  d_expr="$(guest_path_shell_expr "$dest")"
+
+  local prune="\\( -name .git -o -name node_modules -o -name .DS_Store"
+  if (( ! include_dist )); then
+    prune+=" -o -path ./dist"
+  fi
+  local p norm_p
+  for p in "$@"; do
+    [[ -n "$p" ]] || continue
+    norm_p="$(normalize_relpath "$p")"
+    prune+=" -o -path ./${norm_p}"
+  done
+  prune+=" \\) -prune"
+
+  printf 'd=%s; [ -d "$d" ] || { echo "zbx: guest directory not found: $d" >&2; exit 1; }; cd "$d" && find . %s -o -print0 | COPYFILE_DISABLE=1 tar -cf - --no-recursion --null -T -' \
+    "$d_expr" "$prune"
+}
+
+# Validate every entry of an untrusted guest tar archive on the host BEFORE extracting.
+# Compatible with both BSD tar (macOS) and GNU tar (Linux) via LC_ALL=C and --numeric-owner.
+validate_tar_archive() {
+  local tar_file="$1"
+  local work_tmp="$2"
+  [[ -f "$tar_file" && -s "$tar_file" ]] || die "guest tar stream is empty or missing"
+
+  local tf_list="${work_tmp}/tar.tf"
+  local tvf_list="${work_tmp}/tar.tvf"
+
+  LC_ALL=C tar -tf "$tar_file" > "$tf_list" || die "failed to inspect guest tar archive"
+  LC_ALL=C tar --numeric-owner -tvf "$tar_file" > "$tvf_list" || die "failed to inspect guest tar archive metadata"
+
+  awk -v tf_file="$tf_list" '
+    function fail(msg) {
+      print "zbx: unsafe guest tar archive: " msg > "/dev/stderr"
+      failed = 1
+      exit 1
+    }
+
+    function norm_path(raw, allow_empty,    p, n, i, seg, out, parts) {
+      if (raw == "") fail("empty entry path")
+      if (substr(raw, 1, 1) == "/") fail("absolute path not allowed: " raw)
+      p = raw
+      while (length(p) > 0 && substr(p, length(p), 1) == "/") {
+        p = substr(p, 1, length(p) - 1)
+      }
+      n = split(p, parts, "/")
+      out = ""
+      for (i = 1; i <= n; i++) {
+        seg = parts[i]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") fail("path traversal '\''..'\'' not allowed: " raw)
+        if (tolower(seg) == ".git") fail("'\''.git'\'' entry not allowed in guest archive: " raw)
+        out = (out == "" ? seg : out "/" seg)
+      }
+      if (out == "" && !allow_empty) {
+        fail("non-directory entry cannot target archive root: " raw)
+      }
+      return out
+    }
+
+    function record_parents(norm,    n, i, parts, acc) {
+      if (norm == "") return
+      n = split(norm, parts, "/")
+      acc = ""
+      for (i = 1; i < n; i++) {
+        acc = (acc == "" ? parts[i] : acc "/" parts[i])
+        parent_dirs[tolower(acc)] = 1
+      }
+    }
+
+    function check_symlink_target(norm_entry, target,    n, i, parts, depth, seen_non_dotdot, seg) {
+      if (target == "") fail("empty symlink target for: " norm_entry)
+      if (substr(target, 1, 1) == "/") fail("absolute symlink target not allowed: " norm_entry " -> " target)
+
+      n = split(norm_entry, parts, "/")
+      depth = n - 1
+
+      n = split(target, parts, "/")
+      seen_non_dotdot = 0
+      for (i = 1; i <= n; i++) {
+        seg = parts[i]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") {
+          if (seen_non_dotdot) {
+            fail("symlink target contains '\''..'\'' after path component: " norm_entry " -> " target)
+          }
+          if (depth <= 0) {
+            fail("symlink escapes extraction root: " norm_entry " -> " target)
+          }
+          depth--
+        } else {
+          seen_non_dotdot = 1
+          depth++
+          if (tolower(seg) == ".git") {
+            fail("symlink targets '\''.git'\'': " norm_entry " -> " target)
+          }
+        }
+      }
+    }
+
+    function check_hardlink_target(norm_entry, target,    tnorm) {
+      if (target == "") fail("empty hardlink target for: " norm_entry)
+      if (substr(target, 1, 1) == "/") fail("absolute hardlink target not allowed: " norm_entry " -> " target)
+      tnorm = norm_path(target, 0)
+      hardlink_targets[tolower(tnorm)] = norm_entry
+      record_parents(tnorm)
+    }
+
+    BEGIN {
+      failed = 0
+      tf_count = 0
+      tvf_count = 0
+      perm = "^[-dlh][r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xsStT-][.+@]?"
+      mon = "(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+      ty = "([0-9][0-9]:[0-9][0-9]|[0-9]+)"
+      bsd_re = perm "[ \t]+[0-9]+[ \t]+-?[0-9]+[ \t]+-?[0-9]+[ \t]+[0-9]+[ \t]+(" mon "[ \t]+[0-9]+[ \t]+" ty "|[0-9]+[ \t]+" mon "[ \t]+" ty ") "
+      gnu_re = perm "[ \t]+-?[0-9]+/-?[0-9]+[ \t]+[0-9]+[ \t]+[0-9]+-[0-9][0-9]-[0-9][0-9][ \t]+[0-9][0-9]:[0-9][0-9](:[0-9][0-9])? "
+    }
+
+    FILENAME == tf_file {
+      tf_count++
+      names[tf_count] = $0
+      next
+    }
+
+    {
+      tvf_count++
+      if (tvf_count > tf_count) fail("tar listing line count mismatch")
+      name = names[tvf_count]
+      vline = $0
+      t = substr(vline, 1, 1)
+      if (t != "-" && t != "d" && t != "l" && t != "h") {
+        fail("disallowed entry type '\''" t "'\'' (devices/FIFOs/special files not allowed): " vline)
+      }
+      if (match(vline, gnu_re)) {
+        payload = substr(vline, RLENGTH + 1)
+      } else if (match(vline, bsd_re)) {
+        payload = substr(vline, RLENGTH + 1)
+      } else {
+        fail("unrecognized tar listing format: " vline)
+      }
+
+      norm = norm_path(name, (t == "d" ? 1 : 0))
+      norm_lc = tolower(norm)
+      record_parents(norm)
+
+      if (t == "-" || t == "d") {
+        if (payload != name) {
+          fail("tar entry name mismatch: " name)
+        }
+        if (norm != "") {
+          if (norm_lc in symlinks) fail("duplicate/colliding path with symlink: " norm)
+          non_symlinks[norm_lc] = 1
+        }
+      } else if (t == "l") {
+        prefix = name " -> "
+        if (length(payload) < length(prefix) || substr(payload, 1, length(prefix)) != prefix) {
+          fail("malformed symlink entry: " vline)
+        }
+        target = substr(payload, length(prefix) + 1)
+        check_symlink_target(norm, target)
+        if ((norm_lc in symlinks) || (norm_lc in non_symlinks)) {
+          fail("duplicate/colliding symlink path: " norm)
+        }
+        symlinks[norm_lc] = norm
+      } else if (t == "h") {
+        prefix = name " link to "
+        if (length(payload) < length(prefix) || substr(payload, 1, length(prefix)) != prefix) {
+          fail("malformed hardlink entry: " vline)
+        }
+        target = substr(payload, length(prefix) + 1)
+        check_hardlink_target(norm, target)
+        if (norm_lc in symlinks) fail("duplicate/colliding path with symlink: " norm)
+        non_symlinks[norm_lc] = 1
+      }
+    }
+
+    END {
+      if (failed) exit 1
+      if (tvf_count != tf_count) {
+        fail("tar listing line count mismatch")
+      }
+      for (s in symlinks) {
+        if (s in parent_dirs) {
+          fail("archive entry traverses symlink directory: " symlinks[s])
+        }
+        if (s in hardlink_targets) {
+          fail("hardlink targets symlink: " hardlink_targets[s] " -> " symlinks[s])
+        }
+      }
+    }
+  ' "$tf_list" "$tvf_list" || return 1
+}
+
+diffrepo_git() {
+  local gitdir="$1"
+  local worktree="$2"
+  shift 2
+  GIT_CONFIG_NOSYSTEM=1 \
+  GIT_CONFIG_GLOBAL=/dev/null \
+  git \
+    -c init.defaultBranch=main \
+    -c core.bare=false \
+    -c core.hooksPath=/dev/null \
+    -c core.fsmonitor=false \
+    -c core.autocrlf=false \
+    -c diff.external= \
+    -c user.name=zbx \
+    -c user.email=zbx@localhost \
+    --git-dir="$gitdir" \
+    --work-tree="$worktree" \
+    "$@"
+}
+
+do_diff() {
+  local name="$1"
+  local repo="$2"
+  local dest="$3"
+  local stat_only="$4"
+  local has_out="$5"
+  local out_path="$6"
+  local include_dist="$7"
+  shift 7
+
+  validate_name "$name"
+  validate_dest "$dest"
+  if (( has_out )); then
+    validate_out_path "$out_path"
+  fi
+  [[ -d "$repo" ]] || die "repo path not found: $repo"
+  git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse --show-toplevel >/dev/null 2>&1 \
+    || die "not a git repository: $repo"
+
+  local root
+  root="$(git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse --show-toplevel)"
+  git -C "$root" -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse --verify HEAD >/dev/null 2>&1 \
+    || die "host repository has no valid HEAD commit: $root"
+
+  local -a archive_excl=(
+    ":!.git"
+    ":!node_modules"
+    ":!**/node_modules"
+    ":!**/node_modules/**"
+    ":!.DS_Store"
+    ":!**/.DS_Store"
+  )
+  if (( ! include_dist )); then
+    archive_excl+=(":!dist")
+  fi
+  local p norm_p
+  for p in "$@"; do
+    [[ -n "$p" ]] || continue
+    norm_p="$(normalize_relpath "$p")"
+    archive_excl+=(":!${norm_p}")
+  done
+
+  local -a pathspecs=(-- . "${archive_excl[@]}")
+  local guest_tar_cmd
+  guest_tar_cmd="$(build_guest_tar_script "$dest" "$include_dist" "$@")"
+  local cn
+  cn="$(cname "$name")"
+
+  local diff_mode_flag="--binary"
+  if (( stat_only )); then
+    diff_mode_flag="--stat"
+  fi
+
+  if (( DRY_RUN )); then
+    printf '+ git -C %q archive --format=tar HEAD %s\n' "$root" "${pathspecs[*]}"
+    printf '+ %q exec %q sh -c %q\n' "$(dry_engine_label)" "$cn" "$guest_tar_cmd"
+    if (( has_out )); then
+      printf '+ git diff --cached %s --no-ext-diff --no-textconv --no-color > %q\n' "$diff_mode_flag" "$out_path"
+    else
+      printf '+ git diff --cached %s --no-ext-diff --no-textconv --no-color\n' "$diff_mode_flag"
+    fi
+    return 0
+  fi
+
+  ensure_machine >&2
+  init_engine
+  container_running "$name" || die "box '$name' is not running (run: zbx up --name $name)"
+
+  # Run inside a subshell so EXIT/INT/TERM traps stay isolated and never clobber caller traps.
+  (
+    trap 'cleanup_diff_tmp' EXIT
+    trap 'cleanup_diff_tmp; exit 130' INT
+    trap 'cleanup_diff_tmp; exit 143' TERM
+
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+      GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
+      GIT_EXTERNAL_DIFF GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+
+    ZBX_DIFF_TMP_DIR="$(mktemp -d)"
+    local gitdir="${ZBX_DIFF_TMP_DIR}/diffrepo.git"
+    local worktree="${ZBX_DIFF_TMP_DIR}/worktree"
+    local guest_tar="${ZBX_DIFF_TMP_DIR}/guest.tar"
+    mkdir -p "$worktree"
+
+    GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_GLOBAL=/dev/null \
+    git \
+      -c init.defaultBranch=main \
+      -c core.hooksPath=/dev/null \
+      -c core.fsmonitor=false \
+      -c core.autocrlf=false \
+      init -q --bare "$gitdir"
+
+    # Extract host HEAD baseline with matching exclusions (skip archive if HEAD has no non-excluded files).
+    local empty_tree
+    empty_tree="$(git -C "$root" -c core.hooksPath=/dev/null -c core.fsmonitor=false hash-object -t tree /dev/null)"
+    if [[ -n "$(git -C "$root" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c diff.external= diff-tree --no-ext-diff --no-textconv -r --name-only "$empty_tree" HEAD "${pathspecs[@]}")" ]]; then
+      git -C "$root" -c core.hooksPath=/dev/null -c core.fsmonitor=false archive --format=tar HEAD "${pathspecs[@]}" \
+        | COPYFILE_DISABLE=1 tar -xf - -C "$worktree" --no-same-owner --no-same-permissions
+    fi
+
+    diffrepo_git "$gitdir" "$worktree" add -f -A
+    diffrepo_git "$gitdir" "$worktree" commit -q --allow-empty -m baseline
+
+    # Clear worktree completely (gitdir is isolated outside worktree) before extracting guest snapshot.
+    find "$worktree" -type d -exec chmod u+rwx {} + 2>/dev/null || true
+    rm -rf "$worktree"
+    mkdir -p "$worktree"
+
+    # Stream untrusted guest workspace tar to temp file and validate BEFORE extracting.
+    if ! "$ENGINE_BIN" exec "$cn" sh -c "$guest_tar_cmd" </dev/null > "$guest_tar"; then
+      die "failed to snapshot guest workspace from '$name:$dest'"
+    fi
+    validate_tar_archive "$guest_tar" "$ZBX_DIFF_TMP_DIR"
+    COPYFILE_DISABLE=1 tar -xf "$guest_tar" -C "$worktree" --no-same-owner --no-same-permissions
+
+    diffrepo_git "$gitdir" "$worktree" add -A
+
+    local -a diff_args=(diff --cached "$diff_mode_flag" --no-ext-diff --no-textconv --no-color)
+    if (( has_out )); then
+      local out_dir
+      out_dir="$(dirname "$out_path")"
+      mkdir -p "$out_dir"
+      [[ ! -L "$out_path" ]] || die "output path must not be a symlink: $out_path"
+      [[ ! -d "$out_path" ]] || die "output path must not be a directory: $out_path"
+      ZBX_DIFF_TMP_OUT="$(mktemp "${out_dir%/}/.zbx-tmp.XXXXXX")"
+      diffrepo_git "$gitdir" "$worktree" "${diff_args[@]}" > "$ZBX_DIFF_TMP_OUT"
+      mv "$ZBX_DIFF_TMP_OUT" "$out_path"
+      ZBX_DIFF_TMP_OUT=""
+      echo "zbx: wrote diff to $out_path" >&2
+    else
+      diffrepo_git "$gitdir" "$worktree" "${diff_args[@]}"
+    fi
+  )
+}
+
+cmd_diff() {
+  local name=""
+  local explicit_name=0
+  local repo=""
+  local dest=""
+  local stat_only=0
+  local has_out=0
+  local out_path=""
+  local include_dist=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)
+        [[ $# -ge 2 ]] || die "missing value for --name"
+        validate_name "$2"
+        name="$2"
+        explicit_name=1
+        shift 2
+        ;;
+      --repo)
+        [[ $# -ge 2 && -n "$2" ]] || die "missing value for --repo"
+        repo="$2"
+        shift 2
+        ;;
+      --dest)
+        [[ $# -ge 2 ]] || die "missing value for --dest"
+        validate_dest "$2"
+        dest="$2"
+        shift 2
+        ;;
+      --out)
+        [[ $# -ge 2 ]] || die "missing value for --out"
+        has_out=1
+        out_path="$2"
+        shift 2
+        ;;
+      --stat) stat_only=1; shift ;;
+      --include-dist) include_dist=1; shift ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for diff: $1" ;;
+    esac
+  done
+
+  if (( has_out )); then
+    validate_out_path "$out_path"
+  fi
+
+  if [[ -z "$repo" ]]; then
+    repo="$(default_repo_root)"
+  fi
+  [[ -d "$repo" ]] || die "repo path not found: $repo"
+  local root
+  root="$(git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse --show-toplevel 2>/dev/null || true)"
+  [[ -n "$root" ]] || die "not a git repository: $repo"
+
+  if (( ! explicit_name )); then
+    name="$(default_name_for_repo "$root")"
+  fi
+  validate_name "$name"
+  load_profile_for_box "$name" "$root" "$explicit_name"
+  dest="${dest:-${PROF_DEST:-$(default_dest_for_engine)}}"
+  validate_dest "$dest"
+
+  local -a preserve=()
+  if [[ -n "$PROF_PRESERVE" ]]; then
+    local -a PROFILE_PRESERVE_ARR=()
+    split_words_into_preserve "$PROF_PRESERVE"
+    preserve=(${PROFILE_PRESERVE_ARR[@]+"${PROFILE_PRESERVE_ARR[@]}"})
+  fi
+
+  do_diff "$name" "$root" "$dest" "$stat_only" "$has_out" "$out_path" "$include_dist" ${preserve[@]+"${preserve[@]}"}
+}
+
 cmd_exec() {
   local name=""
+  local explicit_name=0
   local dir=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --name) name="${2:-}"; shift 2 ;;
-      --dir) dir="${2:-}"; shift 2 ;;
+      --name) require_opt_arg "$@"; name="$2"; explicit_name=1; shift 2 ;;
+      --dir) require_opt_arg "$@"; dir="$2"; shift 2 ;;
       --dry-run) DRY_RUN=1; shift ;;
       --) shift; break ;;
       -h|--help) usage; exit 0 ;;
@@ -1457,9 +3199,11 @@ cmd_exec() {
 
   local root
   root="$(default_repo_root)"
-  [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
+  if (( ! explicit_name )); then
+    name="$(default_name_for_repo "$root")"
+  fi
   validate_name "$name"
-  load_profile "$name"
+  load_profile_for_box "$name" "$root" "$explicit_name"
   dir="${dir:-${PROF_DEST:-$(default_dest_for_engine)}}"
   validate_dest "$dir"
 
@@ -1496,11 +3240,12 @@ cmd_exec() {
 
 cmd_shell() {
   local name=""
+  local explicit_name=0
   local dir=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --name) name="${2:-}"; shift 2 ;;
-      --dir) dir="${2:-}"; shift 2 ;;
+      --name) require_opt_arg "$@"; name="$2"; explicit_name=1; shift 2 ;;
+      --dir) require_opt_arg "$@"; dir="$2"; shift 2 ;;
       --dry-run) DRY_RUN=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown option for shell: $1" ;;
@@ -1509,9 +3254,11 @@ cmd_shell() {
 
   local root
   root="$(default_repo_root)"
-  [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
+  if (( ! explicit_name )); then
+    name="$(default_name_for_repo "$root")"
+  fi
   validate_name "$name"
-  load_profile "$name"
+  load_profile_for_box "$name" "$root" "$explicit_name"
   dir="${dir:-${PROF_DEST:-$(default_dest_for_engine)}}"
   validate_dest "$dir"
 
@@ -1537,11 +3284,309 @@ cmd_shell() {
   exec "$ENGINE_BIN" exec -it -w "$dir" "$cn" bash -l
 }
 
+format_egress_log() {
+  local name="$1"
+  local proxy_cn="$2"
+  local blocked_only="$3"
+  local tail_n="$4"
+  local raw_log="$5"
+
+  local pfile="${PROF_SOURCE_FILE:-$DEFAULT_CONFIG_DIR/repos/${name}.env}"
+  local hint_flag
+  hint_flag="$(hint_name_flag "$name")"
+  echo "=== egress log: $name ($proxy_cn) ==="
+
+  local formatted
+  formatted="$(printf '%s\n' "$raw_log" | awk -v blocked_only="$blocked_only" -v tail_n="${tail_n:-0}" '
+    function skip_ws(s, pos, len,    c) {
+      while (pos <= len) {
+        c = substr(s, pos, 1)
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") pos++
+        else break
+      }
+      return pos
+    }
+    function parse_str(s, pos, len,    out, c, esc) {
+      pos++
+      out = ""
+      while (pos <= len) {
+        c = substr(s, pos, 1)
+        if (c == "\\") {
+          pos++
+          if (pos > len) return -1
+          esc = substr(s, pos, 1)
+          if (esc == "\"" || esc == "\\" || esc == "/") out = out esc
+          else if (esc == "n") out = out " "
+          else if (esc == "r") out = out " "
+          else if (esc == "t") out = out " "
+          else if (esc == "u" && pos + 4 <= len) { pos += 4 }
+          else out = out esc
+          pos++
+        } else if (c == "\"") {
+          parsed_str = out
+          return pos + 1
+        } else {
+          out = out c
+          pos++
+        }
+      }
+      return -1
+    }
+    function parse_json_obj(line, fields,    len, pos, key, c, val_start) {
+      delete fields
+      len = length(line)
+      pos = skip_ws(line, 1, len)
+      if (pos > len || substr(line, pos, 1) != "{") return 0
+      pos++
+      while (pos <= len) {
+        pos = skip_ws(line, pos, len)
+        if (pos > len) return 0
+        c = substr(line, pos, 1)
+        if (c == "}") return 1
+        if (c == ",") { pos++; continue }
+        if (c != "\"") return 0
+        pos = parse_str(line, pos, len)
+        if (pos < 0) return 0
+        key = parsed_str
+        pos = skip_ws(line, pos, len)
+        if (pos > len || substr(line, pos, 1) != ":") return 0
+        pos = skip_ws(line, pos + 1, len)
+        if (pos > len) return 0
+        c = substr(line, pos, 1)
+        if (c == "\"") {
+          pos = parse_str(line, pos, len)
+          if (pos < 0) return 0
+          fields[key] = parsed_str
+        } else {
+          val_start = pos
+          while (pos <= len) {
+            c = substr(line, pos, 1)
+            if (c == "," || c == "}" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+            pos++
+          }
+          fields[key] = substr(line, val_start, pos - val_start)
+        }
+      }
+      return 0
+    }
+    NF == 0 { next }
+    {
+      if (!parse_json_obj($0, f)) next
+      ts = f["ts"]
+      action = f["action"]
+      method = f["method"]
+      host = f["host"]
+      port = f["port"]
+      reason = f["reason"]
+      if (action == "") next
+      if (blocked_only == 1 && action != "blocked") next
+      hp = (port ~ /^[1-9][0-9]*$/) ? (host ":" port) : host
+      count++
+      rows[count] = sprintf("%-20s  %-7s  %-7s  %-30s  %s", ts, action, method, hp, reason)
+    }
+    END {
+      if (count == 0) exit 0
+      printf "%-20s  %-7s  %-7s  %-30s  %s\n", "TIMESTAMP", "ACTION", "METHOD", "HOST:PORT", "REASON"
+      start = 1
+      if (tail_n > 0 && count > tail_n) {
+        start = count - tail_n + 1
+      }
+      for (i = start; i <= count; i++) {
+        print rows[i]
+      }
+    }
+  ')"
+
+  if [[ -z "$formatted" ]]; then
+    if (( blocked_only )); then
+      echo "No blocked egress requests logged for '$name'."
+    else
+      echo "No egress requests logged for '$name'."
+    fi
+  else
+    printf '%s\n' "$formatted"
+  fi
+
+  local uniq_blocked
+  uniq_blocked="$(printf '%s\n' "$raw_log" | awk '
+    function skip_ws(s, pos, len,    c) {
+      while (pos <= len) {
+        c = substr(s, pos, 1)
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") pos++
+        else break
+      }
+      return pos
+    }
+    function parse_str(s, pos, len,    out, c, esc) {
+      pos++
+      out = ""
+      while (pos <= len) {
+        c = substr(s, pos, 1)
+        if (c == "\\") {
+          pos++
+          if (pos > len) return -1
+          esc = substr(s, pos, 1)
+          if (esc == "\"" || esc == "\\" || esc == "/") out = out esc
+          else if (esc == "u" && pos + 4 <= len) { pos += 4 }
+          else out = out esc
+          pos++
+        } else if (c == "\"") {
+          parsed_str = out
+          return pos + 1
+        } else {
+          out = out c
+          pos++
+        }
+      }
+      return -1
+    }
+    function parse_json_obj(line, fields,    len, pos, key, c, val_start) {
+      delete fields
+      len = length(line)
+      pos = skip_ws(line, 1, len)
+      if (pos > len || substr(line, pos, 1) != "{") return 0
+      pos++
+      while (pos <= len) {
+        pos = skip_ws(line, pos, len)
+        if (pos > len) return 0
+        c = substr(line, pos, 1)
+        if (c == "}") return 1
+        if (c == ",") { pos++; continue }
+        if (c != "\"") return 0
+        pos = parse_str(line, pos, len)
+        if (pos < 0) return 0
+        key = parsed_str
+        pos = skip_ws(line, pos, len)
+        if (pos > len || substr(line, pos, 1) != ":") return 0
+        pos = skip_ws(line, pos + 1, len)
+        if (pos > len) return 0
+        c = substr(line, pos, 1)
+        if (c == "\"") {
+          pos = parse_str(line, pos, len)
+          if (pos < 0) return 0
+          fields[key] = parsed_str
+        } else {
+          val_start = pos
+          while (pos <= len) {
+            c = substr(line, pos, 1)
+            if (c == "," || c == "}" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+            pos++
+          }
+          fields[key] = substr(line, val_start, pos - val_start)
+        }
+      }
+      return 0
+    }
+    NF == 0 { next }
+    {
+      if (!parse_json_obj($0, f)) next
+      if (f["action"] == "blocked" && f["host"] != "") {
+        print f["host"]
+      }
+    }
+  ' | LC_ALL=C sort -u)"
+
+  if [[ -n "$uniq_blocked" ]]; then
+    echo ""
+    echo "Blocked hosts (unique):"
+    local bh suggested_add=""
+    while IFS= read -r bh; do
+      [[ -n "$bh" ]] || continue
+      echo "  $bh"
+      if is_valid_exact_host "$bh"; then
+        suggested_add+="${suggested_add:+ }$bh"
+      fi
+    done <<< "$uniq_blocked"
+    if [[ -n "$suggested_add" ]]; then
+      echo ""
+      echo "To allow host(s), add them to ALLOW_HOSTS in $pfile and recreate the box:"
+      if [[ -n "$PROF_ALLOW_HOSTS" ]]; then
+        echo "  ALLOW_HOSTS=\"${PROF_ALLOW_HOSTS} ${suggested_add}\""
+      else
+        echo "  ALLOW_HOSTS=\"${suggested_add}\""
+      fi
+      echo "  zbx up --recreate${hint_flag}"
+    fi
+  fi
+}
+
+cmd_egress() {
+  local name=""
+  local explicit_name=0
+  local blocked_only=1
+  local tail_n=""
+  local clear_log=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) require_opt_arg "$@"; name="$2"; explicit_name=1; shift 2 ;;
+      --blocked-only) blocked_only=1; shift ;;
+      --all) blocked_only=0; shift ;;
+      --tail) require_opt_arg "$@"; tail_n="$2"; shift 2 ;;
+      --clear) clear_log=1; shift ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for egress: $1" ;;
+    esac
+  done
+
+  if [[ -n "$tail_n" ]]; then
+    local tre='^[1-9][0-9]*$'
+    [[ "$tail_n" =~ $tre ]] || die "invalid --tail value (expected positive integer): $tail_n"
+  fi
+
+  local root
+  root="$(default_repo_root)"
+  if (( ! explicit_name )); then
+    name="$(default_name_for_repo "$root")"
+  fi
+  validate_name "$name"
+  load_profile_for_box "$name" "$root" "$explicit_name"
+
+  if [[ "$(peek_engine_kind)" == "tart" ]]; then
+    die "tart engine does not support ALLOW_HOSTS / SECRET_HEADERS egress proxy yet"
+  fi
+
+  local proxy_cn hint_flag
+  proxy_cn="$(proxy_cname "$name")"
+  hint_flag="$(hint_name_flag "$name")"
+
+  ensure_machine
+  if (( ! DRY_RUN )); then
+    init_engine
+    if ! raw_container_exists "$proxy_cn"; then
+      die "no egress proxy sidecar found for box '$name' (configure ALLOW_HOSTS in ${PROF_SOURCE_FILE:-$DEFAULT_CONFIG_DIR/repos/${name}.env} and run: zbx up${hint_flag})"
+    fi
+    if ! raw_container_running "$proxy_cn"; then
+      die "egress proxy sidecar '$proxy_cn' is not running (run: zbx up${hint_flag})"
+    fi
+  fi
+
+  if (( clear_log )); then
+    if (( DRY_RUN )); then
+      run_engine exec "$proxy_cn" sh -c ': > /run/zbx/egress.log'
+      return 0
+    fi
+    run_engine_quiet exec "$proxy_cn" sh -c ': > /run/zbx/egress.log'
+    echo "zbx: cleared egress log for $name ($proxy_cn)"
+    return 0
+  fi
+
+  if (( DRY_RUN )); then
+    run_engine exec "$proxy_cn" sh -c 'cat /run/zbx/egress.log 2>/dev/null || true'
+    return 0
+  fi
+
+  local raw_log
+  raw_log="$("$ENGINE_BIN" exec "$proxy_cn" sh -c 'cat /run/zbx/egress.log 2>/dev/null || true')"
+  format_egress_log "$name" "$proxy_cn" "$blocked_only" "$tail_n" "$raw_log"
+}
+
 cmd_status() {
   local name=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --name) name="${2:-}"; shift 2 ;;
+      --name) require_opt_arg "$@"; name="$2"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown option for status: $1" ;;
     esac
@@ -1564,7 +3609,7 @@ cmd_status() {
     return 0
   fi
   if [[ -n "$name" ]]; then
-    "$ENGINE_BIN" ps -a --filter "name=^$(cname "$name")\$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
+    "$ENGINE_BIN" ps -a --filter "label=zbx.name=$name" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
     return 0
   fi
   if [[ "$ENGINE_KIND" == "podman" ]]; then
@@ -1577,9 +3622,10 @@ cmd_status() {
 
 cmd_down() {
   local name=""
+  local explicit_name=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --name) name="${2:-}"; shift 2 ;;
+      --name) require_opt_arg "$@"; name="$2"; explicit_name=1; shift 2 ;;
       --dry-run) DRY_RUN=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown option for down: $1" ;;
@@ -1588,40 +3634,14 @@ cmd_down() {
 
   local root
   root="$(default_repo_root)"
-  [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
+  if (( ! explicit_name )); then
+    name="$(default_name_for_repo "$root")"
+  fi
   validate_name "$name"
-  load_profile "$name"
+  load_profile_for_box "$name" "$root" "$explicit_name"
 
   ensure_machine
-  local cn
-  cn="$(cname "$name")"
-  if [[ "$(peek_engine_kind)" == "tart" ]]; then
-    if (( DRY_RUN )); then
-      run_engine stop "$cn"
-      run_engine delete "$cn"
-      return 0
-    fi
-    if container_exists "$name"; then
-      if container_running "$name"; then
-        "$ENGINE_BIN" stop "$cn" >/dev/null 2>&1 || true
-      fi
-      run_engine_quiet delete "$cn"
-      echo "zbx: destroyed: $name ($cn)"
-    else
-      echo "zbx: not found: $name"
-    fi
-    return 0
-  fi
-  if (( DRY_RUN )); then
-    run_engine rm -f "$cn"
-    return 0
-  fi
-  if container_exists "$name"; then
-    run_engine_quiet rm -f "$cn"
-    echo "zbx: destroyed: $name"
-  else
-    echo "zbx: not found: $name"
-  fi
+  destroy_box "$name"
 }
 
 build_one_image() {
@@ -1723,8 +3743,10 @@ main() {
     up)      cmd_up "$@" ;;
     sync)    cmd_sync "$@" ;;
     pull)    cmd_pull "$@" ;;
+    diff)    cmd_diff "$@" ;;
     exec)    cmd_exec "$@" ;;
     shell)   cmd_shell "$@" ;;
+    egress)  cmd_egress "$@" ;;
     status)  cmd_status "$@" ;;
     down)    cmd_down "$@" ;;
     images)  cmd_images "$@" ;;
