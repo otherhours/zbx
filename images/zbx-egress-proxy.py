@@ -82,11 +82,26 @@ HOP_BY_HOP_HEADERS = frozenset(
 )
 
 AWS_IPV6_IMDS = ipaddress.ip_address("fd00:ec2::254")
+CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+THIS_NET_V4 = ipaddress.IPv4Network("0.0.0.0/8")
+NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 DEFAULT_ALLOWED_PORTS = frozenset({80, 443})
 DEFAULT_PLACEHOLDER = "zbx-proxy-placeholder"
+CLIENT_TIMEOUT = 30.0
 UPSTREAM_TIMEOUT = 60.0
 TUNNEL_IDLE_TIMEOUT = 300.0
-MAX_REQUEST_BODY_BYTES = 100 * 1024 * 1024  # 100 MiB safety cap
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap for 256 MiB sidecar
+MAX_LOG_BYTES = 4 * 1024 * 1024  # Rotate at 4 MiB (<= 8 MiB total in 16 MiB tmpfs)
+MAX_TRAILER_LINES = 64
+MAX_CONCURRENT_REQUESTS = 64
+ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+CHUNK_SIZE_RE = re.compile(rb"^[0-9A-Fa-f]{1,16}$")
+
+
+def _has_numeric_final_label(host: str) -> bool:
+    """Return True for raw IPv4 literals or all-numeric final labels like *.0.1."""
+    return host.rsplit(".", 1)[-1].isdigit()
 
 
 def normalize_host(raw: str) -> str | None:
@@ -106,6 +121,8 @@ def normalize_host(raw: str) -> str | None:
     host = host.lower()
     if not EXACT_HOST_RE.match(host):
         return None
+    if _has_numeric_final_label(host):
+        return None
     return host
 
 
@@ -119,10 +136,10 @@ def validate_allow_pattern(raw: str) -> str:
             raise ValueError(f"invalid control/whitespace in allow_hosts entry: {raw!r}")
     low = raw.lower()
     if low.startswith("*."):
-        if not WILDCARD_HOST_RE.match(low):
+        if not WILDCARD_HOST_RE.match(low) or _has_numeric_final_label(low[2:]):
             raise ValueError(f"invalid wildcard allow_hosts entry: {raw!r}")
         return low
-    if not EXACT_HOST_RE.match(low):
+    if not EXACT_HOST_RE.match(low) or _has_numeric_final_label(low):
         raise ValueError(f"invalid exact allow_hosts entry: {raw!r}")
     return low
 
@@ -155,32 +172,54 @@ class HostAllowlist:
         return False
 
 
+def _is_blocked_ip_obj(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    allow_loopback: bool = False,
+) -> bool:
+    """Default-deny all non-global IPs (including RFC1918, CGNAT, ULA, and transition prefixes)."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        # Recursively check IPv4-embedded IPv6 transition prefixes.
+        if ip.ipv4_mapped is not None:
+            return _is_blocked_ip_obj(ip.ipv4_mapped, allow_loopback=allow_loopback)
+        if ip.sixtofour is not None:
+            return _is_blocked_ip_obj(ip.sixtofour, allow_loopback=allow_loopback)
+        if ip.teredo is not None:
+            srv_ip, cli_ip = ip.teredo
+            return _is_blocked_ip_obj(srv_ip, allow_loopback=allow_loopback) or _is_blocked_ip_obj(
+                cli_ip, allow_loopback=allow_loopback
+            )
+        if ip in NAT64_WELL_KNOWN or ip in NAT64_LOCAL:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            return _is_blocked_ip_obj(embedded_v4, allow_loopback=allow_loopback)
+        if ip == AWS_IPV6_IMDS:
+            return True
+
+    if ip.is_loopback:
+        return not allow_loopback
+
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip in CGNAT_NET or ip in THIS_NET_V4:
+            return True
+
+    if (
+        ip.is_private
+        or ip.is_link_local
+        or ip.is_unspecified
+        or ip.is_multicast
+        or ip.is_reserved
+        or not ip.is_global
+    ):
+        return True
+    return False
+
+
 def is_blocked_ip(ip_str: str, allow_loopback: bool = False) -> bool:
     """Return True if an upstream IP should be blocked for SSRF/metadata safety."""
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
-
-    # Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1, ::ffff:169.254.169.254)
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-
-    if ip.is_loopback:
-        return not allow_loopback
-    if ip.is_link_local:
-        return True
-    if ip.is_unspecified:
-        return True
-    if ip.is_multicast:
-        return True
-    if ip == AWS_IPV6_IMDS:
-        return True
-    # Block IPv4 reserved space (e.g. 240.0.0.0/4) and 0.0.0.0/8 ("this network")
-    if isinstance(ip, ipaddress.IPv4Address):
-        if ip.is_reserved or ip in ipaddress.IPv4Network("0.0.0.0/8"):
-            return True
-    return False
+    return _is_blocked_ip_obj(ip, allow_loopback=allow_loopback)
 
 
 class BlockedUpstreamIPError(Exception):
@@ -328,12 +367,23 @@ class EgressLogger:
             "reason": safe_reason,
         }
         line = json.dumps(entry, separators=(",", ":")) + "\n"
+        payload = line.encode("utf-8")
         with self._lock:
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
             try:
-                os.write(fd, line.encode("utf-8"))
-            finally:
-                os.close(fd)
+                try:
+                    st = os.stat(self.path)
+                    if st.st_size + len(payload) > MAX_LOG_BYTES:
+                        os.replace(self.path, f"{self.path}.1")
+                except FileNotFoundError:
+                    pass
+                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+                try:
+                    os.write(fd, payload)
+                finally:
+                    os.close(fd)
+            except OSError:
+                # Never allow log write errors (e.g. ENOSPC) to fail or crash proxying.
+                pass
 
 
 class ProxyConfig:
@@ -524,18 +574,24 @@ def _read_chunked_body(rfile: Any, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> b
     total = 0
     while True:
         size_line = rfile.readline(65536)
-        if not size_line:
-            raise ValueError("unexpected EOF in chunked body")
+        if not size_line or not size_line.endswith(b"\n"):
+            raise ValueError("invalid or truncated chunk size line")
         size_str = size_line.split(b";", 1)[0].strip()
+        if not CHUNK_SIZE_RE.match(size_str):
+            raise ValueError("invalid chunk size")
         chunk_size = int(size_str, 16)
-        if chunk_size < 0:
-            raise ValueError("negative chunk size")
         if chunk_size == 0:
-            # Consume trailer headers until empty line
+            # Consume trailer headers until empty line (strictly bounded)
+            trailer_count = 0
             while True:
                 trailer = rfile.readline(65536)
                 if trailer in (b"\r\n", b"\n", b""):
                     break
+                if not trailer.endswith(b"\n"):
+                    raise ValueError("overlong chunk trailer")
+                trailer_count += 1
+                if trailer_count > MAX_TRAILER_LINES:
+                    raise ValueError("too many chunk trailer headers")
             break
         total += chunk_size
         if total > max_bytes:
@@ -554,24 +610,72 @@ def _read_request_body(handler: http.server.BaseHTTPRequestHandler) -> bytes | N
     te_vals = handler.headers.get_all("Transfer-Encoding")
     if cl_vals and te_vals:
         raise ValueError("ambiguous Content-Length and Transfer-Encoding headers")
+
+    # Satisfy Expect: 100-continue before attempting to read client body so curl
+    # and HTTP/1.1 clients do not stall waiting for 100 Continue.
+    expect_vals = handler.headers.get_all("Expect") or []
+    for ev in expect_vals:
+        if ev.strip().lower() == "100-continue":
+            if handler.request_version == "HTTP/1.1":
+                handler.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                handler.wfile.flush()
+            break
+
     if te_vals:
-        joined = ",".join(te_vals).lower()
-        if "chunked" in joined:
+        tokens = [
+            tok.strip().lower()
+            for raw_te in te_vals
+            for tok in raw_te.split(",")
+            if tok.strip()
+        ]
+        if tokens == ["chunked"]:
             return _read_chunked_body(handler.rfile)
         raise ValueError("unsupported Transfer-Encoding")
     if cl_vals:
         if len(cl_vals) > 1:
             raise ValueError("multiple Content-Length headers")
-        try:
-            length = int(cl_vals[0].strip())
-        except ValueError as exc:
-            raise ValueError("invalid Content-Length") from exc
+        raw_cl = cl_vals[0].strip()
+        if not ASCII_DIGITS_RE.match(raw_cl):
+            raise ValueError("invalid Content-Length")
+        length = int(raw_cl, 10)
         if length < 0 or length > MAX_REQUEST_BODY_BYTES:
             raise ValueError("Content-Length out of range")
         if length == 0:
             return b""
         return _read_exact(handler.rfile, length)
     return None
+
+
+def _collect_forward_headers(
+    headers: http.client.HTTPMessage,
+    skip_headers: set[str] | frozenset[str],
+) -> list[tuple[str, str]]:
+    """Validate client headers and preserve duplicates as an ordered list."""
+    out: list[tuple[str, str]] = []
+    for k, v in headers.items():
+        if not HEADER_NAME_RE.match(k):
+            raise ValueError("invalid request header name")
+        if "\r" in v or "\n" in v:
+            raise ValueError("invalid request header value")
+        if k.lower() in skip_headers:
+            continue
+        out.append((k, v))
+    return out
+
+
+def _send_upstream_request(
+    conn: http.client.HTTPConnection,
+    method: str,
+    path: str,
+    headers_list: list[tuple[str, str]],
+    body: bytes | None,
+) -> http.client.HTTPResponse:
+    """Send upstream request preserving multi-value headers (e.g. Cookie)."""
+    conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+    for k, v in headers_list:
+        conn.putheader(k, v)
+    conn.endheaders(body)
+    return conn.getresponse()
 
 
 def _send_plain_response(
@@ -598,7 +702,7 @@ def _relay_upstream_response(
 ) -> None:
     """Relay upstream HTTP status, headers, and streaming/fixed body to client."""
     resp_conn_tokens = _connection_header_tokens(resp.headers)
-    skip_headers = HOP_BY_HOP_HEADERS | resp_conn_tokens
+    skip_headers = set(HOP_BY_HOP_HEADERS | resp_conn_tokens)
 
     content_length = resp.getheader("Content-Length")
     no_body = (
@@ -606,7 +710,10 @@ def _relay_upstream_response(
         or (100 <= resp.status < 200)
         or resp.status in (204, 304)
     )
-    use_chunked = (not no_body) and (content_length is None)
+    is_http10 = handler.request_version == "HTTP/1.0"
+    use_chunked = (not no_body) and (not is_http10) and (bool(resp.chunked) or content_length is None)
+    if use_chunked or resp.chunked:
+        skip_headers.add("content-length")
 
     handler.send_response(resp.status, resp.reason)
     for k, v in resp.headers.items():
@@ -706,11 +813,39 @@ class ThreadingHTTPServer(http.server.ThreadingHTTPServer):
     ) -> None:
         self.proxy_config = proxy_config
         self.egress_logger = egress_logger
+        self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
         super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"Content-Length: 26\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b"Too many open connections\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
 
 class BaseEgressHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = CLIENT_TIMEOUT
     server: ThreadingHTTPServer
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -750,9 +885,9 @@ class AllowlistProxyHandler(BaseEgressHandler):
             return
 
         raw_host, raw_port = target.split(":", 1)
-        try:
-            port = int(raw_port)
-        except ValueError:
+        if ASCII_DIGITS_RE.match(raw_port):
+            port = int(raw_port, 10)
+        else:
             port = -1
 
         norm_host = normalize_host(raw_host)
@@ -840,20 +975,26 @@ class AllowlistProxyHandler(BaseEgressHandler):
             _send_plain_response(self, 502, "Bad Gateway", f"Upstream connection failed: {exc}\n")
             return
 
-        logger.log(
-            action="allowed",
-            listener="proxy",
-            method="CONNECT",
-            host=norm_host,
-            port=port,
-            reason="allowed",
-        )
-
-        self.wfile.write(
-            b"HTTP/1.1 200 Connection Established\r\n"
-            b"Proxy-Agent: zbx-egress-proxy\r\n\r\n"
-        )
-        self.wfile.flush()
+        try:
+            logger.log(
+                action="allowed",
+                listener="proxy",
+                method="CONNECT",
+                host=norm_host,
+                port=port,
+                reason="allowed",
+            )
+            self.wfile.write(
+                b"HTTP/1.1 200 Connection Established\r\n"
+                b"Proxy-Agent: zbx-egress-proxy\r\n\r\n"
+            )
+            self.wfile.flush()
+        except Exception:
+            try:
+                upstream_sock.close()
+            except OSError:
+                pass
+            raise
         self.close_connection = True
         _tunnel_bidirectional(self.connection, upstream_sock)
 
@@ -955,19 +1096,21 @@ class AllowlistProxyHandler(BaseEgressHandler):
             upstream_path = f"{upstream_path}?{parsed.query}"
 
         conn_tokens = _connection_header_tokens(self.headers)
-        skip_headers = HOP_BY_HOP_HEADERS | conn_tokens | {"host", "content-length"}
+        skip_headers = HOP_BY_HOP_HEADERS | conn_tokens | {"host", "content-length", "expect"}
 
         # Never inject SECRET_HEADERS over cleartext HTTP on Listener 1.
-        fwd_headers: dict[str, str] = {}
         host_header = norm_host if port == 80 else f"{norm_host}:{port}"
-        fwd_headers["Host"] = host_header
-        for k, v in self.headers.items():
-            if k.lower() in skip_headers:
-                continue
-            fwd_headers[k] = v
+        try:
+            client_headers = _collect_forward_headers(self.headers, skip_headers)
+        except ValueError as exc:
+            _send_plain_response(self, 400, "Bad Request", f"{exc}\n")
+            return
+
+        fwd_headers: list[tuple[str, str]] = [("Host", host_header)]
+        fwd_headers.extend(client_headers)
         if body is not None:
-            fwd_headers["Content-Length"] = str(len(body))
-        fwd_headers["Connection"] = "close"
+            fwd_headers.append(("Content-Length", str(len(body))))
+        fwd_headers.append(("Connection", "close"))
 
         conn = PinnedHTTPConnection(
             norm_host,
@@ -975,8 +1118,7 @@ class AllowlistProxyHandler(BaseEgressHandler):
             allow_loopback=cfg.allow_loopback_upstream,
         )
         try:
-            conn.request(self.command, upstream_path, body=body, headers=fwd_headers)
-            resp = conn.getresponse()
+            resp = _send_upstream_request(conn, self.command, upstream_path, fwd_headers, body)
             logger.log(
                 action="allowed",
                 listener="proxy",
@@ -1155,21 +1297,25 @@ class SecretGatewayHandler(BaseEgressHandler):
         skip_headers = HOP_BY_HOP_HEADERS | conn_tokens | secret_names_lower | {
             "host",
             "content-length",
+            "expect",
         }
 
-        fwd_headers: dict[str, str] = {"Host": norm_host}
-        for k, v in self.headers.items():
-            if k.lower() in skip_headers:
-                continue
-            fwd_headers[k] = v
+        try:
+            client_headers = _collect_forward_headers(self.headers, skip_headers)
+        except ValueError as exc:
+            _send_plain_response(self, 400, "Bad Request", f"{exc}\n")
+            return
+
+        fwd_headers: list[tuple[str, str]] = [("Host", norm_host)]
+        fwd_headers.extend(client_headers)
 
         # Inject the real credential headers on the proxy side only.
         for hname, hval in secret_rules:
-            fwd_headers[hname] = hval
+            fwd_headers.append((hname, hval))
 
         if body is not None:
-            fwd_headers["Content-Length"] = str(len(body))
-        fwd_headers["Connection"] = "close"
+            fwd_headers.append(("Content-Length", str(len(body))))
+        fwd_headers.append(("Connection", "close"))
 
         # Upstream connection: verified HTTPS on port 443 in production.
         # Test-only override is strictly gated behind BOTH test CLI flags.
@@ -1209,8 +1355,7 @@ class SecretGatewayHandler(BaseEgressHandler):
             )
 
         try:
-            conn.request(self.command, upstream_path, body=body, headers=fwd_headers)
-            resp = conn.getresponse()
+            resp = _send_upstream_request(conn, self.command, upstream_path, fwd_headers, body)
             logger.log(
                 action="allowed",
                 listener="gateway",
