@@ -46,6 +46,8 @@ Usage:
   zbx sync    [--name <n>] [--repo <path>] [--dest /work] [--include-dist] [--dirty]
               [--keep-deps] [--preserve <relpath>]... [--dry-run]
   zbx pull    [--name <n>] [--dir <guest-dir>] [--dry-run] <remote-path> [local-path]
+  zbx diff    [--name <n>] [--repo <path>] [--dest <guest-dir>] [--stat] [--out <file>]
+              [--include-dist] [--dry-run]
   zbx exec    [--name <n>] [--dir /work] [--dry-run] [--] <command...>
   zbx shell   [--name <n>] [--dir /work] [--dry-run]
   zbx status  [--name <n>]
@@ -326,6 +328,34 @@ validate_relpath() {
   [[ "$p" != /* ]] || die "preserve path must be relative: $p"
   [[ "$p" != *".."* ]] || die "preserve path must not contain '..': $p"
   [[ "$p" =~ ^[a-zA-Z0-9._/-]+$ ]] || die "invalid characters in preserve path: $p"
+}
+
+normalize_relpath() {
+  local p="$1"
+  validate_relpath "$p"
+  while [[ "$p" == ./* ]]; do
+    p="${p#./}"
+  done
+  while [[ "$p" == */ ]]; do
+    p="${p%/}"
+  done
+  [[ -n "$p" && "$p" != "." ]] || die "invalid preserve path: $1"
+  printf '%s\n' "$p"
+}
+
+validate_out_path() {
+  local p="${1:-}"
+  [[ -n "$p" ]] || die "empty output path"
+  [[ "$p" != -* ]] || die "output path must not start with '-': $p"
+  case "$p" in
+    *\\*) die "invalid backslash in output path: $p" ;;
+  esac
+  case "/$p/" in
+    */../*) die "output path must not contain '..': $p" ;;
+  esac
+  [[ "$p" != */ ]] || die "output path must be a file, not a directory: $p"
+  [[ ! -L "$p" ]] || die "output path must not be a symlink: $p"
+  [[ ! -d "$p" ]] || die "output path must not be a directory: $p"
 }
 
 validate_memory() {
@@ -1440,6 +1470,447 @@ cmd_pull() {
   echo "zbx: pulled $name:$resolved_remote -> $local_path"
 }
 
+ZBX_DIFF_TMP_DIR=""
+ZBX_DIFF_TMP_OUT=""
+
+cleanup_diff_tmp() {
+  if [[ -n "${ZBX_DIFF_TMP_OUT:-}" ]]; then
+    rm -f "$ZBX_DIFF_TMP_OUT" 2>/dev/null || true
+    ZBX_DIFF_TMP_OUT=""
+  fi
+  if [[ -n "${ZBX_DIFF_TMP_DIR:-}" && -d "$ZBX_DIFF_TMP_DIR" ]]; then
+    find "$ZBX_DIFF_TMP_DIR" -type d -exec chmod u+rwx {} + 2>/dev/null || true
+    rm -rf "$ZBX_DIFF_TMP_DIR" 2>/dev/null || true
+    ZBX_DIFF_TMP_DIR=""
+  fi
+}
+
+build_guest_tar_script() {
+  local dest="$1"
+  local include_dist="$2"
+  shift 2
+
+  local d_expr
+  d_expr="$(guest_path_shell_expr "$dest")"
+
+  local prune="\\( -name .git -o -name node_modules -o -name .DS_Store"
+  if (( ! include_dist )); then
+    prune+=" -o -path ./dist"
+  fi
+  local p norm_p
+  for p in "$@"; do
+    [[ -n "$p" ]] || continue
+    norm_p="$(normalize_relpath "$p")"
+    prune+=" -o -path ./${norm_p}"
+  done
+  prune+=" \\) -prune"
+
+  printf 'd=%s; [ -d "$d" ] || { echo "zbx: guest directory not found: $d" >&2; exit 1; }; cd "$d" && find . %s -o -print0 | COPYFILE_DISABLE=1 tar -cf - --no-recursion --null -T -' \
+    "$d_expr" "$prune"
+}
+
+# Validate every entry of an untrusted guest tar archive on the host BEFORE extracting.
+# Compatible with both BSD tar (macOS) and GNU tar (Linux) via LC_ALL=C and --numeric-owner.
+validate_tar_archive() {
+  local tar_file="$1"
+  local work_tmp="$2"
+  [[ -f "$tar_file" && -s "$tar_file" ]] || die "guest tar stream is empty or missing"
+
+  local tf_list="${work_tmp}/tar.tf"
+  local tvf_list="${work_tmp}/tar.tvf"
+
+  LC_ALL=C tar -tf "$tar_file" > "$tf_list" || die "failed to inspect guest tar archive"
+  LC_ALL=C tar --numeric-owner -tvf "$tar_file" > "$tvf_list" || die "failed to inspect guest tar archive metadata"
+
+  awk -v tf_file="$tf_list" '
+    function fail(msg) {
+      print "zbx: unsafe guest tar archive: " msg > "/dev/stderr"
+      failed = 1
+      exit 1
+    }
+
+    function norm_path(raw, allow_empty,    p, n, i, seg, out, parts) {
+      if (raw == "") fail("empty entry path")
+      if (substr(raw, 1, 1) == "/") fail("absolute path not allowed: " raw)
+      p = raw
+      while (length(p) > 0 && substr(p, length(p), 1) == "/") {
+        p = substr(p, 1, length(p) - 1)
+      }
+      n = split(p, parts, "/")
+      out = ""
+      for (i = 1; i <= n; i++) {
+        seg = parts[i]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") fail("path traversal '\''..'\'' not allowed: " raw)
+        if (tolower(seg) == ".git") fail("'\''.git'\'' entry not allowed in guest archive: " raw)
+        out = (out == "" ? seg : out "/" seg)
+      }
+      if (out == "" && !allow_empty) {
+        fail("non-directory entry cannot target archive root: " raw)
+      }
+      return out
+    }
+
+    function record_parents(norm,    n, i, parts, acc) {
+      if (norm == "") return
+      n = split(norm, parts, "/")
+      acc = ""
+      for (i = 1; i < n; i++) {
+        acc = (acc == "" ? parts[i] : acc "/" parts[i])
+        parent_dirs[tolower(acc)] = 1
+      }
+    }
+
+    function check_symlink_target(norm_entry, target,    n, i, parts, depth, seen_non_dotdot, seg) {
+      if (target == "") fail("empty symlink target for: " norm_entry)
+      if (substr(target, 1, 1) == "/") fail("absolute symlink target not allowed: " norm_entry " -> " target)
+
+      n = split(norm_entry, parts, "/")
+      depth = n - 1
+
+      n = split(target, parts, "/")
+      seen_non_dotdot = 0
+      for (i = 1; i <= n; i++) {
+        seg = parts[i]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") {
+          if (seen_non_dotdot) {
+            fail("symlink target contains '\''..'\'' after path component: " norm_entry " -> " target)
+          }
+          if (depth <= 0) {
+            fail("symlink escapes extraction root: " norm_entry " -> " target)
+          }
+          depth--
+        } else {
+          seen_non_dotdot = 1
+          depth++
+          if (tolower(seg) == ".git") {
+            fail("symlink targets '\''.git'\'': " norm_entry " -> " target)
+          }
+        }
+      }
+    }
+
+    function check_hardlink_target(norm_entry, target,    tnorm) {
+      if (target == "") fail("empty hardlink target for: " norm_entry)
+      if (substr(target, 1, 1) == "/") fail("absolute hardlink target not allowed: " norm_entry " -> " target)
+      tnorm = norm_path(target, 0)
+      hardlink_targets[tolower(tnorm)] = norm_entry
+      record_parents(tnorm)
+    }
+
+    BEGIN {
+      failed = 0
+      tf_count = 0
+      tvf_count = 0
+      perm = "^[-dlh][r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xsStT-][.+@]?"
+      mon = "(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+      ty = "([0-9][0-9]:[0-9][0-9]|[0-9]+)"
+      bsd_re = perm "[ \t]+[0-9]+[ \t]+-?[0-9]+[ \t]+-?[0-9]+[ \t]+[0-9]+[ \t]+(" mon "[ \t]+[0-9]+[ \t]+" ty "|[0-9]+[ \t]+" mon "[ \t]+" ty ") "
+      gnu_re = perm "[ \t]+-?[0-9]+/-?[0-9]+[ \t]+[0-9]+[ \t]+[0-9]+-[0-9][0-9]-[0-9][0-9][ \t]+[0-9][0-9]:[0-9][0-9](:[0-9][0-9])? "
+    }
+
+    FILENAME == tf_file {
+      tf_count++
+      names[tf_count] = $0
+      next
+    }
+
+    {
+      tvf_count++
+      if (tvf_count > tf_count) fail("tar listing line count mismatch")
+      name = names[tvf_count]
+      vline = $0
+      t = substr(vline, 1, 1)
+      if (t != "-" && t != "d" && t != "l" && t != "h") {
+        fail("disallowed entry type '\''" t "'\'' (devices/FIFOs/special files not allowed): " vline)
+      }
+      if (match(vline, gnu_re)) {
+        payload = substr(vline, RLENGTH + 1)
+      } else if (match(vline, bsd_re)) {
+        payload = substr(vline, RLENGTH + 1)
+      } else {
+        fail("unrecognized tar listing format: " vline)
+      }
+
+      norm = norm_path(name, (t == "d" ? 1 : 0))
+      norm_lc = tolower(norm)
+      record_parents(norm)
+
+      if (t == "-" || t == "d") {
+        if (payload != name) {
+          fail("tar entry name mismatch: " name)
+        }
+        if (norm != "") {
+          if (norm_lc in symlinks) fail("duplicate/colliding path with symlink: " norm)
+          non_symlinks[norm_lc] = 1
+        }
+      } else if (t == "l") {
+        prefix = name " -> "
+        if (length(payload) < length(prefix) || substr(payload, 1, length(prefix)) != prefix) {
+          fail("malformed symlink entry: " vline)
+        }
+        target = substr(payload, length(prefix) + 1)
+        check_symlink_target(norm, target)
+        if ((norm_lc in symlinks) || (norm_lc in non_symlinks)) {
+          fail("duplicate/colliding symlink path: " norm)
+        }
+        symlinks[norm_lc] = norm
+      } else if (t == "h") {
+        prefix = name " link to "
+        if (length(payload) < length(prefix) || substr(payload, 1, length(prefix)) != prefix) {
+          fail("malformed hardlink entry: " vline)
+        }
+        target = substr(payload, length(prefix) + 1)
+        check_hardlink_target(norm, target)
+        if (norm_lc in symlinks) fail("duplicate/colliding path with symlink: " norm)
+        non_symlinks[norm_lc] = 1
+      }
+    }
+
+    END {
+      if (failed) exit 1
+      if (tvf_count != tf_count) {
+        fail("tar listing line count mismatch")
+      }
+      for (s in symlinks) {
+        if (s in parent_dirs) {
+          fail("archive entry traverses symlink directory: " symlinks[s])
+        }
+        if (s in hardlink_targets) {
+          fail("hardlink targets symlink: " hardlink_targets[s] " -> " symlinks[s])
+        }
+      }
+    }
+  ' "$tf_list" "$tvf_list" || return 1
+}
+
+diffrepo_git() {
+  local gitdir="$1"
+  local worktree="$2"
+  shift 2
+  GIT_CONFIG_NOSYSTEM=1 \
+  GIT_CONFIG_GLOBAL=/dev/null \
+  git \
+    -c init.defaultBranch=main \
+    -c core.bare=false \
+    -c core.hooksPath=/dev/null \
+    -c core.fsmonitor=false \
+    -c core.autocrlf=false \
+    -c diff.external= \
+    -c user.name=zbx \
+    -c user.email=zbx@localhost \
+    --git-dir="$gitdir" \
+    --work-tree="$worktree" \
+    "$@"
+}
+
+do_diff() {
+  local name="$1"
+  local repo="$2"
+  local dest="$3"
+  local stat_only="$4"
+  local has_out="$5"
+  local out_path="$6"
+  local include_dist="$7"
+  shift 7
+
+  validate_name "$name"
+  validate_dest "$dest"
+  if (( has_out )); then
+    validate_out_path "$out_path"
+  fi
+  [[ -d "$repo" ]] || die "repo path not found: $repo"
+  git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse --show-toplevel >/dev/null 2>&1 \
+    || die "not a git repository: $repo"
+
+  local root
+  root="$(git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse --show-toplevel)"
+  git -C "$root" -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse --verify HEAD >/dev/null 2>&1 \
+    || die "host repository has no valid HEAD commit: $root"
+
+  local -a archive_excl=(
+    ":!.git"
+    ":!node_modules"
+    ":!**/node_modules"
+    ":!**/node_modules/**"
+    ":!.DS_Store"
+    ":!**/.DS_Store"
+  )
+  if (( ! include_dist )); then
+    archive_excl+=(":!dist")
+  fi
+  local p norm_p
+  for p in "$@"; do
+    [[ -n "$p" ]] || continue
+    norm_p="$(normalize_relpath "$p")"
+    archive_excl+=(":!${norm_p}")
+  done
+
+  local -a pathspecs=(-- . "${archive_excl[@]}")
+  local guest_tar_cmd
+  guest_tar_cmd="$(build_guest_tar_script "$dest" "$include_dist" "$@")"
+  local cn
+  cn="$(cname "$name")"
+
+  local diff_mode_flag="--binary"
+  if (( stat_only )); then
+    diff_mode_flag="--stat"
+  fi
+
+  if (( DRY_RUN )); then
+    printf '+ git -C %q archive --format=tar HEAD %s\n' "$root" "${pathspecs[*]}"
+    printf '+ %q exec %q sh -c %q\n' "$(dry_engine_label)" "$cn" "$guest_tar_cmd"
+    if (( has_out )); then
+      printf '+ git diff --cached %s --no-ext-diff --no-textconv --no-color > %q\n' "$diff_mode_flag" "$out_path"
+    else
+      printf '+ git diff --cached %s --no-ext-diff --no-textconv --no-color\n' "$diff_mode_flag"
+    fi
+    return 0
+  fi
+
+  ensure_machine >&2
+  init_engine
+  container_running "$name" || die "box '$name' is not running (run: zbx up --name $name)"
+
+  # Run inside a subshell so EXIT/INT/TERM traps stay isolated and never clobber caller traps.
+  (
+    trap 'cleanup_diff_tmp' EXIT
+    trap 'cleanup_diff_tmp; exit 130' INT
+    trap 'cleanup_diff_tmp; exit 143' TERM
+
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+      GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
+      GIT_EXTERNAL_DIFF GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+
+    ZBX_DIFF_TMP_DIR="$(mktemp -d)"
+    local gitdir="${ZBX_DIFF_TMP_DIR}/diffrepo.git"
+    local worktree="${ZBX_DIFF_TMP_DIR}/worktree"
+    local guest_tar="${ZBX_DIFF_TMP_DIR}/guest.tar"
+    mkdir -p "$worktree"
+
+    GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_GLOBAL=/dev/null \
+    git \
+      -c init.defaultBranch=main \
+      -c core.hooksPath=/dev/null \
+      -c core.fsmonitor=false \
+      -c core.autocrlf=false \
+      init -q --bare "$gitdir"
+
+    # Extract host HEAD baseline with matching exclusions (skip archive if HEAD has no non-excluded files).
+    local empty_tree
+    empty_tree="$(git -C "$root" -c core.hooksPath=/dev/null -c core.fsmonitor=false hash-object -t tree /dev/null)"
+    if [[ -n "$(git -C "$root" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c diff.external= diff-tree --no-ext-diff --no-textconv -r --name-only "$empty_tree" HEAD "${pathspecs[@]}")" ]]; then
+      git -C "$root" -c core.hooksPath=/dev/null -c core.fsmonitor=false archive --format=tar HEAD "${pathspecs[@]}" \
+        | COPYFILE_DISABLE=1 tar -xf - -C "$worktree" --no-same-owner --no-same-permissions
+    fi
+
+    diffrepo_git "$gitdir" "$worktree" add -f -A
+    diffrepo_git "$gitdir" "$worktree" commit -q --allow-empty -m baseline
+
+    # Clear worktree completely (gitdir is isolated outside worktree) before extracting guest snapshot.
+    find "$worktree" -type d -exec chmod u+rwx {} + 2>/dev/null || true
+    rm -rf "$worktree"
+    mkdir -p "$worktree"
+
+    # Stream untrusted guest workspace tar to temp file and validate BEFORE extracting.
+    if ! "$ENGINE_BIN" exec "$cn" sh -c "$guest_tar_cmd" </dev/null > "$guest_tar"; then
+      die "failed to snapshot guest workspace from '$name:$dest'"
+    fi
+    validate_tar_archive "$guest_tar" "$ZBX_DIFF_TMP_DIR"
+    COPYFILE_DISABLE=1 tar -xf "$guest_tar" -C "$worktree" --no-same-owner --no-same-permissions
+
+    diffrepo_git "$gitdir" "$worktree" add -A
+
+    local -a diff_args=(diff --cached "$diff_mode_flag" --no-ext-diff --no-textconv --no-color)
+    if (( has_out )); then
+      mkdir -p "$(dirname "$out_path")"
+      [[ ! -L "$out_path" ]] || die "output path must not be a symlink: $out_path"
+      [[ ! -d "$out_path" ]] || die "output path must not be a directory: $out_path"
+      ZBX_DIFF_TMP_OUT="${out_path}.zbx-tmp.$$"
+      [[ ! -L "$ZBX_DIFF_TMP_OUT" ]] || die "refusing to overwrite symlink temp file: $ZBX_DIFF_TMP_OUT"
+      rm -f "$ZBX_DIFF_TMP_OUT"
+      diffrepo_git "$gitdir" "$worktree" "${diff_args[@]}" > "$ZBX_DIFF_TMP_OUT"
+      mv "$ZBX_DIFF_TMP_OUT" "$out_path"
+      ZBX_DIFF_TMP_OUT=""
+      echo "zbx: wrote diff to $out_path" >&2
+    else
+      diffrepo_git "$gitdir" "$worktree" "${diff_args[@]}"
+    fi
+  )
+}
+
+cmd_diff() {
+  local name=""
+  local repo=""
+  local dest=""
+  local stat_only=0
+  local has_out=0
+  local out_path=""
+  local include_dist=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)
+        [[ $# -ge 2 ]] || die "missing value for --name"
+        validate_name "$2"
+        name="$2"
+        shift 2
+        ;;
+      --repo)
+        [[ $# -ge 2 && -n "$2" ]] || die "missing value for --repo"
+        repo="$2"
+        shift 2
+        ;;
+      --dest)
+        [[ $# -ge 2 ]] || die "missing value for --dest"
+        validate_dest "$2"
+        dest="$2"
+        shift 2
+        ;;
+      --out)
+        [[ $# -ge 2 ]] || die "missing value for --out"
+        has_out=1
+        out_path="$2"
+        shift 2
+        ;;
+      --stat) stat_only=1; shift ;;
+      --include-dist) include_dist=1; shift ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for diff: $1" ;;
+    esac
+  done
+
+  if (( has_out )); then
+    validate_out_path "$out_path"
+  fi
+
+  if [[ -z "$repo" ]]; then
+    repo="$(default_repo_root)"
+  fi
+  [[ -d "$repo" ]] || die "repo path not found: $repo"
+  local root
+  root="$(git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse --show-toplevel 2>/dev/null || true)"
+  [[ -n "$root" ]] || die "not a git repository: $repo"
+
+  [[ -n "$name" ]] || name="$(default_name_for_repo "$root")"
+  validate_name "$name"
+  load_profile "$name"
+  dest="${dest:-${PROF_DEST:-$(default_dest_for_engine)}}"
+  validate_dest "$dest"
+
+  local -a preserve=()
+  if [[ -n "$PROF_PRESERVE" ]]; then
+    local -a PROFILE_PRESERVE_ARR=()
+    split_words_into_preserve "$PROF_PRESERVE"
+    preserve=(${PROFILE_PRESERVE_ARR[@]+"${PROFILE_PRESERVE_ARR[@]}"})
+  fi
+
+  do_diff "$name" "$root" "$dest" "$stat_only" "$has_out" "$out_path" "$include_dist" ${preserve[@]+"${preserve[@]}"}
+}
+
 cmd_exec() {
   local name=""
   local dir=""
@@ -1723,6 +2194,7 @@ main() {
     up)      cmd_up "$@" ;;
     sync)    cmd_sync "$@" ;;
     pull)    cmd_pull "$@" ;;
+    diff)    cmd_diff "$@" ;;
     exec)    cmd_exec "$@" ;;
     shell)   cmd_shell "$@" ;;
     status)  cmd_status "$@" ;;
